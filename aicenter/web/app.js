@@ -1,5 +1,8 @@
 const $ = id => document.getElementById(id);
 const API = '/api/v1';
+const SIDEBAR_WIDTH_KEY = 'aicenter.sidebarWidth';
+const SIDEBAR_DEFAULT_WIDTH = 278;
+const SIDEBAR_MIN_WIDTH = 220;
 const PROFILE_BOUNDARIES = {
   code: '当前目录的代码与命令',
   ops: '当前目录与已登记主机',
@@ -85,6 +88,71 @@ function rememberScroll() {
 function restoreScroll(threadId) {
   requestAnimationFrame(() => {
     $('conversation').scrollTop = state.scrollPositions[threadId] ?? $('conversation').scrollHeight;
+    updateScrollToBottom();
+  });
+}
+
+function updateScrollToBottom() {
+  const scroll = $('conversation');
+  $('scroll-to-bottom').hidden = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight <= 180;
+}
+
+function applySidebarWidth(value) {
+  const maximum = Math.max(SIDEBAR_MIN_WIDTH, Math.min(520, innerWidth - 58 - 360));
+  const width = Math.max(SIDEBAR_MIN_WIDTH, Math.min(maximum, Math.round(value)));
+  document.querySelector('.app-shell').style.setProperty('--sidebar-width', `${width}px`);
+  $('sidebar-resizer').setAttribute('aria-valuemax', String(maximum));
+  $('sidebar-resizer').setAttribute('aria-valuenow', String(width));
+  return width;
+}
+
+function bindSidebarResize() {
+  const resizer = $('sidebar-resizer');
+  const stored = Number(localStorage.getItem(SIDEBAR_WIDTH_KEY));
+  let preferredWidth = Number.isFinite(stored) && stored >= SIDEBAR_MIN_WIDTH ? stored : SIDEBAR_DEFAULT_WIDTH;
+  let pointerId = null;
+  let startX = 0;
+  let startWidth = 0;
+  applySidebarWidth(preferredWidth);
+
+  function saveWidth(value) {
+    preferredWidth = applySidebarWidth(value);
+    localStorage.setItem(SIDEBAR_WIDTH_KEY, String(preferredWidth));
+  }
+
+  resizer.addEventListener('pointerdown', event => {
+    if (event.button !== 0 || matchMedia('(max-width: 860px)').matches) return;
+    pointerId = event.pointerId;
+    startX = event.clientX;
+    startWidth = $('sidebar').getBoundingClientRect().width;
+    resizer.setPointerCapture(pointerId);
+    document.body.classList.add('resizing-sidebar');
+    event.preventDefault();
+  });
+  resizer.addEventListener('pointermove', event => {
+    if (event.pointerId === pointerId) applySidebarWidth(startWidth + event.clientX - startX);
+  });
+  function finishResize(event) {
+    if (event.pointerId !== pointerId) return;
+    pointerId = null;
+    document.body.classList.remove('resizing-sidebar');
+    if (event.type === 'pointercancel') applySidebarWidth(preferredWidth);
+    else saveWidth($('sidebar').getBoundingClientRect().width);
+    if (resizer.hasPointerCapture(event.pointerId)) resizer.releasePointerCapture(event.pointerId);
+  }
+  resizer.addEventListener('pointerup', finishResize);
+  resizer.addEventListener('pointercancel', finishResize);
+  resizer.addEventListener('lostpointercapture', finishResize);
+  resizer.addEventListener('dblclick', () => saveWidth(SIDEBAR_DEFAULT_WIDTH));
+  resizer.addEventListener('keydown', event => {
+    const current = $('sidebar').getBoundingClientRect().width;
+    const next = {ArrowLeft: current - 16, ArrowRight: current + 16, Home: SIDEBAR_MIN_WIDTH, End: 520}[event.key];
+    if (next === undefined) return;
+    event.preventDefault();
+    saveWidth(next);
+  });
+  window.addEventListener('resize', () => {
+    if (pointerId === null) applySidebarWidth(preferredWidth);
   });
 }
 
@@ -213,6 +281,7 @@ function openDraft(projectId = null, visit = true) {
   empty.textContent = '新聊天';
   $('conversation-content').append(empty);
   $('message-input').value = '';
+  requestAnimationFrame(updateScrollToBottom);
   setTitle();
   renderSidebar();
   closePopover();
@@ -549,7 +618,7 @@ function renderTimeline() {
   renderApprovals();
   applySearch();
   refreshIcons();
-  requestAnimationFrame(()=>{scroll.scrollTop=nearBottom?scroll.scrollHeight:oldScroll;});
+  requestAnimationFrame(()=>{scroll.scrollTop=nearBottom?scroll.scrollHeight:oldScroll;updateScrollToBottom();});
 }
 
 function requestDetails(request) {
@@ -740,6 +809,7 @@ async function createProject(event) {
 }
 
 function bindUI() {
+  bindSidebarResize();
   $('home').addEventListener('click',()=>{setSidebarVisible(true);if(state.threads[0])openThread(state.threads[0].id);});
   $('toggle-sidebar').addEventListener('click',()=>setSidebarVisible(!sidebarVisible()));
   $('new-chat').addEventListener('click',()=>openDraft(null));
@@ -757,7 +827,13 @@ function bindUI() {
   $('composer').addEventListener('submit',event=>{event.preventDefault();submitCommand();});
   $('steer').addEventListener('click',()=>submitCommand('steer'));
   $('message-input').addEventListener('keydown',event=>{if(event.key==='Enter'&&!event.shiftKey&&!event.isComposing){event.preventDefault();$('composer').requestSubmit();}});
-  $('conversation').addEventListener('scroll',rememberScroll);
+  $('conversation').addEventListener('scroll',()=>{rememberScroll();updateScrollToBottom();});
+  $('scroll-to-bottom').addEventListener('click',()=>{$('conversation').scrollTo({top:$('conversation').scrollHeight,behavior:'smooth'});});
+  if (window.ResizeObserver) {
+    const observer = new ResizeObserver(updateScrollToBottom);
+    observer.observe($('conversation'));
+    observer.observe($('conversation-content'));
+  }
 }
 
 async function init() {

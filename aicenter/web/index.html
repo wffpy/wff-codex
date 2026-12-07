@@ -27,6 +27,7 @@
         <div class="section-heading chats-heading"><span>聊天</span></div>
         <div id="standalone-list" class="chat-list"></div>
       </div>
+      <div id="sidebar-resizer" class="sidebar-resizer" role="separator" aria-label="调整侧栏宽度" aria-orientation="vertical" aria-controls="sidebar" aria-valuemin="220" aria-valuemax="520" aria-valuenow="278" tabindex="0" title="拖动调整侧栏宽度，双击恢复默认"></div>
     </aside>
     <main class="main-panel">
       <header class="chat-header">
@@ -44,7 +45,10 @@
       </header>
       <div id="search-bar" class="search-bar" hidden><input id="search-input" type="search" placeholder="搜索当前聊天" aria-label="搜索当前聊天"><span id="search-count"></span><button id="close-search" class="icon-button" type="button" aria-label="关闭搜索"><i data-lucide="x"></i></button></div>
       <div id="header-popover" class="header-popover" hidden></div>
-      <div id="conversation" class="conversation-scroll"><div id="conversation-content" class="conversation-content"><div id="empty-state" class="empty-state">新聊天</div></div></div>
+      <div class="conversation-region">
+        <div id="conversation" class="conversation-scroll"><div id="conversation-content" class="conversation-content"><div id="empty-state" class="empty-state">新聊天</div></div></div>
+        <button id="scroll-to-bottom" class="scroll-to-bottom" type="button" title="回到最新消息" aria-label="回到最新消息" hidden><i data-lucide="arrow-down"></i></button>
+      </div>
       <div class="composer-area"><form id="composer" class="composer">
         <textarea id="message-input" rows="2" placeholder="发送消息" aria-label="发送消息"></textarea>
         <div class="composer-bottom">
