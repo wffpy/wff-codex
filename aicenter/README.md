@@ -31,6 +31,9 @@ service account.
 - `GET /api/v1/threads/{id}/preview?itemId=...`: a native item's validated
   preview target. The client cannot supply an arbitrary URL.
 - `GET /api/v1/projects`, `POST /api/v1/projects`: project grouping for chats.
+- `GET /api/v1/automations`, `POST /api/v1/automations`: A0 schedule definitions.
+- `GET /api/v1/automations/{id}`, `POST /api/v1/automations/{id}/run|enabled|archive`: inspect, trigger once, enable/disable, or logically archive an Automation.
+- `GET /api/v1/automation-runs/{id}`: inspect a persisted run.
 - `GET /api/v1/requests`, `POST /api/v1/requests/{id}/response`: native approval
   and input requests. The list includes resolution status but omits answer
   contents. Ordinary command requests cannot be accepted from the web UI
@@ -71,3 +74,41 @@ and use an authenticated SSH tunnel or an authenticated reverse proxy for
 remote access. Browser writes and WebSocket subscriptions require a matching
 `Origin`; CLI requests without an `Origin` remain available on the trusted
 loopback endpoint.
+
+## Automation A0
+
+The scheduler uses `croniter==6.0.0` and the Python standard library timezone
+database. It accepts five-field cron expressions and IANA timezones. A schedule
+is persisted before dispatch, with a unique `(automation_id, version,
+trigger_key)` key. Prompt runs use a dedicated thread and the Automation's
+`workspaces/automation/<automation_id>/{work,env}` paths; script runs are
+limited to the registered deterministic `record_time` script. The scheduler
+holds a data-root lock, skips overlapping runs, and recovers only safe accepted
+runs after restart. Automation deletion is logical archive in A0; work and
+environment directories are retained until a separately verified process
+cleanup feature exists.
+
+## Signed Events And GitHub Pipeline
+
+Set `automation-webhooks.json` and `automation-connectors.json` in the service
+data root from the example files and keep both owner-only (`chmod 600`). Never
+place live tokens in the checkout or Automation workspace. A custom webhook
+uses `X-AICenter-Delivery`, `X-AICenter-Timestamp`, and
+`X-AICenter-Signature: sha256=<HMAC-SHA256(timestamp.delivery.body)>`; the
+timestamp must be within five minutes. GitHub uses `X-Hub-Signature-256`,
+`X-GitHub-Delivery`, and `X-GitHub-Event` with its standard raw-body signature.
+Delivery IDs are persisted before matching event Automations; a repeated
+delivery returns its prior run IDs. Event filters use JMESPath.
+
+GitHub Automations freeze a repository, credential reference, and allowed
+operation list. Prompt output actions require one JSON object; connector writes
+are recorded before sending and uncertain results are never retried. A
+development action pushes a dedicated branch before opening a PR. Trusted Git
+metadata lives outside model-readable workspaces; Git hooks and inherited
+global/system config are disabled. A review action records approval for the
+current head commit. The `merge_guard` script checks that independent review,
+required checks, protected base branch, and unchanged head commit all match
+before issuing a commit-bound merge request. This pipeline requires separate
+server-side development, review, and merge credentials to run against a live
+repository. The current Gateway remains loopback-only; a public webhook entry
+requires an authenticated, rate-limited reverse proxy.

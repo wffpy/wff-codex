@@ -57,11 +57,14 @@ class Supervisor:
         if self.runtime:
             self.runtime.stop()
 
-    def submit(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def submit(self, payload: dict[str, Any], *, internal: bool = False) -> dict[str, Any]:
         command_id = payload.get("id")
         if command_id:
             existing = self.registry.find_command(command_id)
             if existing:
+                existing_thread = self.registry.get_thread(existing["thread_id"])
+                if existing_thread and existing_thread.get("automation_run_id") and not internal:
+                    raise ValueError("automation runs accept only their scheduled command")
                 frozen = ("text", "mode", "expected_turn_id", "related_command_id", "related_voice_id")
                 project = self.registry.get_thread(existing["thread_id"])
                 if any(existing[key] != payload.get(key, "start" if key == "mode" else None) for key in frozen) or (payload.get("thread_id") is not None and existing["thread_id"] != payload["thread_id"]) or (payload.get("profile") is not None and existing["profile"] != payload["profile"]) or (payload.get("project_id") is not None and project["project_id"] != payload["project_id"]):
@@ -74,6 +77,12 @@ class Supervisor:
         existing_thread = self.registry.get_thread(thread_id) if thread_id else None
         if thread_id and not existing_thread:
             raise ValueError("thread not found")
+        if internal:
+            run = self.registry.get_automation_run(existing_thread["automation_run_id"]) if existing_thread and existing_thread.get("automation_run_id") else None
+            if not run or run["thread_id"] != thread_id or run["command_id"] != command_id:
+                raise ValueError("automation command does not match its run")
+        elif existing_thread and existing_thread.get("automation_run_id"):
+            raise ValueError("automation runs accept only their scheduled command")
         profile = get_profile(payload.get("profile") or (existing_thread["profile"] if existing_thread else None))
         if existing_thread and profile.name != existing_thread["profile"]:
             raise ValueError("chat profile cannot be changed after creation")
@@ -96,7 +105,9 @@ class Supervisor:
                 raise ValueError("chat project cannot be changed after creation")
             if existing_thread and existing_thread["title"] == "New chat":
                 self.registry.update_thread(thread_id, title=text[:48].replace("\n", " ").strip() or "New chat")
-        command = self.registry.create_command({**payload, "actor": "single-user", "profile": profile.name, "thread_id": thread_id})
+        command = self.registry.create_command({**payload, "actor": "automation" if internal else "single-user",
+                                                "source": "automation" if internal else payload.get("source", "web"),
+                                                "profile": profile.name, "thread_id": thread_id})
         self._dispatch_async(command["id"])
         return self.registry.get_command(command["id"])  # type: ignore[return-value]
 
@@ -151,7 +162,7 @@ class Supervisor:
         if command.get("thread_id"):
             thread = self.registry.get_thread(command["thread_id"])
             if thread:
-                profile.permission_config(thread["workspace"], self.root)
+                profile.permission_config(thread["workspace"], self.root, self._automation_env(thread))
                 workspace = Path(thread["workspace"])
                 if not workspace.is_dir():
                     workspace.mkdir(parents=True, exist_ok=True)
@@ -178,7 +189,7 @@ class Supervisor:
         if not self.runtime:
             raise AppServerError("app-server runtime is unavailable")
         Path(thread["workspace"], ".aicenter-tmp").mkdir(parents=True, exist_ok=True)
-        response = self.runtime.request("thread/start", profile.thread_params(thread["workspace"], self.root))
+        response = self.runtime.request("thread/start", profile.thread_params(thread["workspace"], self.root, self._automation_env(thread)))
         native_thread_id = response.get("thread", {}).get("id")
         if not native_thread_id:
             raise AppServerError("thread/start did not return a thread id")
@@ -198,7 +209,7 @@ class Supervisor:
             "cwd": thread["workspace"],
             "excludeTurns": True,
             "permissions": "aicenter_workspace",
-            "config": profile.permission_config(thread["workspace"], self.root),
+            "config": profile.permission_config(thread["workspace"], self.root, self._automation_env(thread)),
             "approvalPolicy": profile.approval_policy,
             "approvalsReviewer": profile.approvals_reviewer,
         })
@@ -255,6 +266,8 @@ class Supervisor:
         parent = self.registry.get_thread(parent_thread_id)
         if not parent:
             raise ValueError("parent thread not found")
+        if parent.get("automation_run_id"):
+            raise ValueError("automation run threads cannot create child chats")
         profile = get_profile(payload.get("profile") or parent["profile"])
         child_id = str(__import__("uuid").uuid4())
         child_workspace = parent["workspace"] if parent["project_id"] else str(self.root / "workspaces" / "chats" / child_id)
@@ -293,6 +306,15 @@ class Supervisor:
                 self.registry.update_child(child["child_thread_id"], "cancel_unknown")
                 unresolved.append(child["child_thread_id"])
         return {"parentThreadId": parent_thread_id, "children": self.registry.children(parent_thread_id), "unresolved": unresolved}
+
+    def _automation_env(self, thread: dict[str, Any]) -> str | None:
+        automation_id = thread.get("automation_id")
+        if not automation_id:
+            return None
+        base = self.root / "workspaces" / "automation" / automation_id
+        if Path(thread["workspace"]).resolve() != (base / "work").resolve():
+            raise ValueError("automation thread has an invalid workspace")
+        return str(base / "env")
 
     def _emit(self, thread_id: str, kind: str, payload: Any) -> None:
         event = self.registry.append_event(thread_id, kind, payload)

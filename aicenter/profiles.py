@@ -19,7 +19,7 @@ class Profile:
     model: str | None = None
     remote_mcp: bool = False
 
-    def permission_config(self, cwd: str, root: Path) -> dict[str, Any]:
+    def permission_config(self, cwd: str, root: Path, automation_env: str | None = None) -> dict[str, Any]:
         root = root.resolve()
         workspace = Path(cwd).resolve()
         if not workspace.is_relative_to((root / "workspaces").resolve()):
@@ -30,6 +30,12 @@ class Profile:
             str(workspace): "read" if self.name == "survey" else "write",
             str(root / "codex" / "default" / "tmp"): "read",
         }
+        if automation_env is not None:
+            environment = Path(automation_env).resolve()
+            if (workspace.name != "work" or environment.name != "env" or workspace.parent != environment.parent
+                    or workspace.parent.parent != root / "workspaces" / "automation"):
+                raise ValueError("automation environment must match its managed workspace")
+            filesystem[str(environment)] = "read" if self.name == "survey" else "write"
         return {
             "permissions": {
                 "aicenter_workspace": {
@@ -39,16 +45,16 @@ class Profile:
             },
             "shell_environment_policy": {
                 "inherit": "core",
-                "set": {"TMPDIR": str(workspace / ".aicenter-tmp")},
+                "set": {"TMPDIR": str(workspace / ".aicenter-tmp"), **({"AICENTER_AUTOMATION_ENV": str(environment)} if automation_env else {})},
                 "exclude": ["DEEPSEEK_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY"],
             },
         }
 
-    def thread_params(self, cwd: str, root: Path) -> dict[str, Any]:
+    def thread_params(self, cwd: str, root: Path, automation_env: str | None = None) -> dict[str, Any]:
         params: dict[str, Any] = {
             "cwd": cwd,
             "permissions": "aicenter_workspace",
-            "config": self.permission_config(cwd, root),
+            "config": self.permission_config(cwd, root, automation_env),
             "approvalPolicy": self.approval_policy,
             "approvalsReviewer": self.approvals_reviewer,
             "ephemeral": False,

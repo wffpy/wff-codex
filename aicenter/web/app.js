@@ -15,6 +15,8 @@ const state = {
   thread: null,
   threads: [],
   projects: [],
+  automations: [],
+  automationSelected: null,
   items: new Map(),
   commands: [],
   requests: [],
@@ -265,6 +267,7 @@ function setTitle() {
 }
 
 function openDraft(projectId = null, visit = true) {
+  setAutomationVisible(false);
   rememberScroll();
   state.selected = null;
   state.thread = null;
@@ -352,6 +355,7 @@ function ingestEvent(event) {
 }
 
 async function openThread(threadId, visit = true) {
+  setAutomationVisible(false);
   if (state.selected !== threadId) rememberScroll();
   state.selected = threadId;
   localStorage.setItem('aicenter.thread', threadId);
@@ -696,6 +700,7 @@ async function loadRequests() {
 function showRuntimeNote(message) {
   $('runtime-note').textContent=message;
   $('runtime-note').hidden=!message;
+  $('automation-health').textContent=$('automation-view').hidden?'':message;
 }
 
 async function checkRuntime() {
@@ -719,6 +724,7 @@ function connectEvents() {
   ws.onmessage=event=>{
     const message=JSON.parse(event.data);
     if(message.kind==='registry/changed') {loadSidebar();return;}
+    if(message.kind==='automation/changed') {if(!$('automation-view').hidden)loadAutomations();return;}
     if(message.kind==='request'||message.kind==='request/changed') {loadRequests();return;}
     if(message.kind==='snapshotRequired') {if(message.threadId===state.selected)openThread(state.selected,false);return;}
     if(message.threadId!==state.selected||message.streamEpoch!==state.epoch||message.eventSeq<=state.lastSeq)return;
@@ -808,9 +814,114 @@ async function createProject(event) {
   } catch(error) {showRuntimeNote(error.message);}
 }
 
+async function loadAutomations() {
+  try {
+    const result = await api('/automations');
+    state.automations = result.data || [];
+    const list = $('automation-list');
+    list.replaceChildren();
+    if (!state.automations.length) {
+      const empty = document.createElement('p'); empty.className = 'empty-project'; empty.textContent = '暂无 Automation'; list.append(empty);
+    }
+    for (const automation of state.automations) {
+      const button = document.createElement('button');
+      button.type='button';button.className='automation-row' + (automation.id===state.automationSelected?' active':'');
+      button.dataset.automationId=automation.id;
+      const name=document.createElement('strong');name.textContent=automation.name;
+      const meta=document.createElement('small');meta.textContent=automation.trigger_kind==='event'?`${automation.event_source} · ${automation.event_pattern}`:`${automation.cron} · ${automation.timezone}`;
+      const status=document.createElement('span');status.className='automation-status';status.textContent=automation.enabled?'启用':'停用';
+      button.append(name,meta,status);button.addEventListener('click',()=>selectAutomation(automation.id));list.append(button);
+    }
+    if(state.automationSelected&&!state.automations.some(value=>value.id===state.automationSelected))state.automationSelected=null;
+    if(!state.automationSelected&&state.automations[0])state.automationSelected=state.automations[0].id;
+    if(state.automationSelected)await selectAutomation(state.automationSelected);
+    else $('automation-detail').replaceChildren();
+  } catch(error) {showRuntimeNote(error.message);}
+}
+
+async function selectAutomation(id) {
+  state.automationSelected=id;
+  for(const row of $('automation-list').children)row.classList.toggle('active',row.dataset.automationId===id);
+  const detail=$('automation-detail');detail.replaceChildren();
+  try {
+    const response=await api(`/automations/${encodeURIComponent(id)}`);
+    if(state.automationSelected!==id)return;
+    const automation=response.automation;
+    const heading=document.createElement('h2');heading.textContent=automation.name;detail.append(heading);
+    detail.append(metaList([['触发',automation.trigger_kind==='event'?`${automation.event_source} · ${automation.event_pattern}`:`${automation.cron} · ${automation.timezone}`],
+      ['动作',automation.action],['Profile',automation.profile],['状态',automation.enabled?'启用':'停用'],
+      ['事件过滤',automation.event_filter],['脚本',automation.script_id],['仓库',automation.repository],
+      ['凭证引用',automation.credential_ref],['允许操作',(automation.allowed_operations||[]).join(', ')],
+      ['完成后操作',automation.output_operation]]));
+    const actions=document.createElement('div');actions.className='automation-actions';
+    actions.append(makeButton('立即运行',async()=>{try{await jsonPost(`/automations/${id}/run`,{});await loadAutomations();}catch(error){showRuntimeNote(error.message);}}));
+    actions.append(makeButton(automation.enabled?'停用':'启用',async()=>{try{await jsonPost(`/automations/${id}/enabled`,{enabled:!automation.enabled});await loadAutomations();}catch(error){showRuntimeNote(error.message);}}));
+    actions.append(makeButton('归档',async()=>{try{await jsonPost(`/automations/${id}/archive`,{});state.automationSelected=null;await loadAutomations();}catch(error){showRuntimeNote(error.message);}}));
+    detail.append(actions);
+    const title=document.createElement('h3');title.textContent='最近运行';detail.append(title);
+    const runs=document.createElement('div');runs.className='automation-runs';
+    for(const run of response.runs||[]) {
+      const row=document.createElement('div');row.className='automation-run';
+      const label=document.createElement('strong');label.textContent=`${run.trigger_kind} · ${run.status}`;
+      const when=document.createElement('span');when.textContent=new Date(run.planned_at_utc*1000).toLocaleString();row.append(label,when);
+      if(run.thread_id&&state.threads.some(thread=>thread.id===run.thread_id))row.append(makeButton('打开聊天',()=>openThread(run.thread_id)));
+      if(run.error){const error=document.createElement('p');error.textContent=run.error;row.append(error);}
+      runs.append(row);
+    }
+    if(!runs.children.length){const empty=document.createElement('p');empty.className='empty-project';empty.textContent='暂无运行';runs.append(empty);}
+    detail.append(runs);
+  } catch(error){showRuntimeNote(error.message);}
+}
+
+function setAutomationVisible(visible) {
+  $('automation-view').hidden=!visible;
+  $('automation-nav').classList.toggle('active',visible);
+  for(const selector of ['.chat-header','.search-bar','.conversation-region','.composer-area']) {
+    document.querySelector(selector).inert=visible;
+  }
+}
+
+function showAutomation() {
+  setAutomationVisible(true);
+  closeMobileSidebar();
+  loadAutomations();
+}
+
+async function createAutomation(event) {
+  event.preventDefault();
+  const trigger=$('automation-trigger').value;
+  const action=$('automation-action').value;
+  const payload={name:$('automation-name').value.trim(),trigger_kind:trigger,action,profile:$('automation-profile').value};
+  if($('automation-project').value)payload.project_id=$('automation-project').value;
+  if($('automation-repository').value.trim())payload.repository=$('automation-repository').value.trim();
+  if($('automation-credential').value.trim())payload.credential_ref=$('automation-credential').value.trim();
+  payload.allowed_operations=[...document.querySelectorAll('.automation-operation-list input:checked')].map(input=>input.value);
+  if(trigger==='schedule'){payload.cron=$('automation-cron').value.trim();payload.timezone=$('automation-timezone').value.trim();}
+  else {payload.event_source=$('automation-source').value.trim();payload.event_pattern=$('automation-pattern').value.trim();payload.event_filter=$('automation-filter').value.trim();}
+  if(action==='prompt'){payload.prompt=$('automation-prompt').value.trim();if($('automation-output-operation').value)payload.output_operation=$('automation-output-operation').value;}
+  else payload.script_id=$('automation-script').value;
+  try {
+    const result=await jsonPost('/automations',payload);
+    $('automation-dialog').close();state.automationSelected=result.id;await loadAutomations();
+  } catch(error){showRuntimeNote(error.message);}
+}
+
 function bindUI() {
   bindSidebarResize();
-  $('home').addEventListener('click',()=>{setSidebarVisible(true);if(state.threads[0])openThread(state.threads[0].id);});
+  $('home').addEventListener('click',()=>{setAutomationVisible(false);setSidebarVisible(true);if(state.threads[0])openThread(state.threads[0].id);});
+  $('automation-nav').addEventListener('click',showAutomation);
+  $('automation-sidebar').addEventListener('click',showAutomation);
+  $('automation-close').addEventListener('click',()=>setAutomationVisible(false));
+  $('automation-new').addEventListener('click',()=>{
+    const selector=$('automation-project');selector.replaceChildren();
+    const independent=document.createElement('option');independent.value='';independent.textContent='独立';selector.append(independent);
+    for(const project of state.projects){const option=document.createElement('option');option.value=project.id;option.textContent=project.title;selector.append(option);}
+    $('automation-dialog').showModal();$('automation-name').focus();
+  });
+  $('automation-cancel').addEventListener('click',()=>$('automation-dialog').close());
+  $('automation-form').addEventListener('submit',createAutomation);
+  $('automation-trigger').addEventListener('change',()=>{$('automation-schedule-fields').hidden=$('automation-trigger').value!=='schedule';$('automation-event-fields').hidden=$('automation-trigger').value!=='event';});
+  $('automation-action').addEventListener('change',()=>{$('automation-prompt-fields').hidden=$('automation-action').value!=='prompt';$('automation-script-fields').hidden=$('automation-action').value!=='script';});
   $('toggle-sidebar').addEventListener('click',()=>setSidebarVisible(!sidebarVisible()));
   $('new-chat').addEventListener('click',()=>openDraft(null));
   $('new-project').addEventListener('click',()=>{$('project-dialog').showModal();$('project-name').focus();});

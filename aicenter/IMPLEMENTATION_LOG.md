@@ -69,3 +69,39 @@ no source changes. The protocol manifest pins revision
   history recovery require installing the pinned Codex binary and model
   credentials on that host. Existing preflight-failed commands remain terminal
   audit records; submit a new Command ID after repairing the runtime.
+
+## A0: Automation schedules
+
+- Added `automation.py` with five-field cron and IANA timezone validation,
+  UTC-minute scheduling, a data-root scheduler lock, persisted trigger keys,
+  overlap skipping, safe restart recovery, and a deterministic `record_time`
+  script.
+- Added Registry tables for immutable Automation definitions and run records.
+  Prompt runs receive dedicated thread and Command ids and use
+  `workspaces/automation/<automation_id>/{work,env}`; normal web Commands cannot
+  append to an Automation thread.
+- Added Gateway endpoints for definitions, run-now, enable/disable, logical
+  archive, and run inspection. A0 deliberately does not physically delete
+  shared workspaces, accept webhooks, or claim cross-process scheduling leases.
+- Local verification: 27 Python tests pass with `croniter==6.0.0`; the browser
+  JavaScript check and whitespace check pass.
+
+## A1-A3: events and GitHub pipeline
+
+- A1: Added owner-only webhook source configuration, raw-body HMAC validation,
+  bounded payloads and replay window, JMESPath event filters, and delivery/run
+  deduplication. A signed staging delivery was accepted once, repeated delivery
+  returned the same run, and invalid signatures returned 403.
+- A2: Added GitHub issue/PR webhook normalization and a scoped connector for
+  comments, labels, branch pushes, PR creation, review, and merge. Each write
+  persists an operation record before sending; sent/unknown writes are not
+  retried. Credentials remain in the service root, outside Codex workspaces.
+- A3: Prompt stages consume strict JSON output. The development stage uses
+  trusted Git metadata outside the model workspace and pushes its own branch.
+  Review evidence is bound to the PR head commit and reviewer credential.
+  `merge_guard` checks independent review, current head, required checks,
+  protected base branch, and unknown runs before merging.
+- Local verification covers 34 Python tests, simulated connector responses and a
+  temporary local Git remote. Live GitHub writes and a complete four-stage
+  run await a target repository, webhook configuration, and distinct scoped
+  credentials. Jira, Bitbucket, and Azure DevOps adapters are still pending.

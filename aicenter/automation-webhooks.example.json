@@ -1,0 +1,10 @@
+{
+  "github": {
+    "kind": "github",
+    "secret": "replace-with-github-webhook-secret"
+  },
+  "custom-example": {
+    "kind": "custom",
+    "secret": "replace-with-custom-webhook-secret"
+  }
+}

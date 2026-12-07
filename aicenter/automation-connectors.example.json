@@ -1,0 +1,27 @@
+{
+  "repositories": {
+    "owner/repo": {
+      "base_ref": "main",
+      "ready_label": "ready-for-development",
+      "developer_credential_ref": "development",
+      "required_checks": ["unit-tests"]
+    }
+  },
+  "credentials": {
+    "development": {
+      "token": "replace-with-development-token",
+      "repositories": ["owner/repo"],
+      "operations": ["read", "push_branch", "create_pr"]
+    },
+    "review": {
+      "token": "replace-with-review-token",
+      "repositories": ["owner/repo"],
+      "operations": ["read", "review_pr"]
+    },
+    "merge": {
+      "token": "replace-with-merge-token",
+      "repositories": ["owner/repo"],
+      "operations": ["read", "merge_pr"]
+    }
+  }
+}

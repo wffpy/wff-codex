@@ -5,6 +5,9 @@ import json
 import threading
 import socket
 import os
+import subprocess
+import hmac
+import hashlib
 import http.client
 from pathlib import Path
 
@@ -19,9 +22,303 @@ from aicenter.requests import can_accept
 from aicenter.requests import response_for
 from aicenter.preview import item_target
 from aicenter.__main__ import _load_environment_file
+from aicenter.automation import AutomationManager
+from aicenter.webhooks import WebhookVerifier
+from aicenter.connectors import GitHubConnector
 
 
 class RegistryTests(unittest.TestCase):
+    def test_automation_schedule_is_idempotent_and_scripts_are_deterministic(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            registry = Registry(root / "registry.db")
+            supervisor = Supervisor(registry, root, "missing-codex")
+            manager = AutomationManager(registry, supervisor, root)
+            manager._launch_async = manager._launch
+            automation = manager.create({"name": "Clock", "cron": "* * * * *", "timezone": "UTC", "profile": "survey", "action": "script", "script_id": "record_time"})
+            first = manager.run_now(automation["id"])
+            self.assertEqual(first["status"], "accepted")
+            for _ in range(50):
+                if registry.get_automation_run(first["id"])["status"] == "completed":
+                    break
+                time.sleep(0.01)
+            self.assertEqual(registry.get_automation_run(first["id"])["status"], "completed")
+            active = registry.claim_automation_run(automation["id"], "schedule", "schedule:101", 101, first["workspace"], first["environment"])
+            self.assertEqual(active["status"], "accepted")
+            duplicate = registry.claim_automation_run(automation["id"], "schedule", "schedule:102", 102, first["workspace"], first["environment"])
+            self.assertEqual(duplicate["status"], "skipped")
+            duplicate_again = registry.claim_automation_run(automation["id"], "schedule", "schedule:102", 102, first["workspace"], first["environment"])
+            self.assertEqual(duplicate_again["id"], duplicate["id"])
+
+    def test_automation_prompt_uses_private_workspace_and_environment(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            registry = Registry(root / "registry.db")
+            class StubSupervisor:
+                def __init__(self): self.payloads = []
+                def submit(self, payload, *, internal=False):
+                    self.payloads.append((payload, internal))
+                    return registry.create_command({**payload, "status": "queued"})
+            supervisor = StubSupervisor()
+            manager = AutomationManager(registry, supervisor, root)
+            manager._launch_async = manager._launch
+            automation = manager.create({"name": "Nightly", "cron": "0 3 * * *", "timezone": "UTC", "profile": "code", "action": "prompt", "prompt": "Run $automation_name at $scheduled_at ($run_id)."})
+            run = manager.run_now(automation["id"])
+            for _ in range(50):
+                if supervisor.payloads:
+                    break
+                time.sleep(0.01)
+            payload, internal = supervisor.payloads[0]
+            self.assertTrue(internal)
+            self.assertEqual(payload["thread_id"], run["thread_id"])
+            self.assertEqual(Path(run["workspace"]).resolve(), (root / "workspaces" / "automation" / automation["id"] / "work").resolve())
+            self.assertEqual(Path(run["environment"]).resolve(), (root / "workspaces" / "automation" / automation["id"] / "env").resolve())
+            self.assertTrue(Path(run["workspace"]).is_dir())
+            self.assertTrue(Path(run["environment"]).is_dir())
+            self.assertIn("Nightly", payload["text"])
+
+    def test_automation_validation_rejects_unknown_scripts_and_timezones(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            manager = AutomationManager(Registry(root / "registry.db"), Supervisor(Registry(root / "other.db"), root, "missing"), root)
+            with self.assertRaises(ValueError):
+                manager.create({"name": "Bad", "cron": "* * *", "timezone": "UTC", "profile": "code", "action": "script", "script_id": "record_time"})
+            with self.assertRaises(ValueError):
+                manager.create({"name": "Bad", "cron": "* * * * *", "timezone": "Not/AZone", "profile": "code", "action": "script", "script_id": "record_time"})
+            with self.assertRaises(ValueError):
+                manager.create({"name": "Bad", "cron": "* * * * *", "timezone": "UTC", "profile": "code", "action": "script", "script_id": "shell"})
+
+    def test_automation_api_projection_is_rebuildable(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            registry = Registry(root / "registry.db")
+            manager = AutomationManager(registry, Supervisor(registry, root, "missing"), root)
+            manager._launch_async = manager._launch
+            definition = manager.create({"name": "Inspect", "cron": "*/5 * * * *", "timezone": "UTC", "profile": "survey", "action": "script", "script_id": "record_time"})
+            self.assertEqual(registry.get_automation(definition["id"])["name"], "Inspect")
+            run = manager.run_now(definition["id"])
+            self.assertEqual(registry.get_automation_run(run["id"])["automation_id"], definition["id"])
+            self.assertEqual(registry.list_automation_runs(definition["id"])[0]["definition"]["script_id"], "record_time")
+
+    def test_script_crash_recovers_as_unknown_without_reexecuting(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            registry = Registry(root / "registry.db")
+            manager = AutomationManager(registry, Supervisor(registry, root, "missing"), root)
+            definition = manager.create({"name": "Clock", "cron": "* * * * *", "action": "script", "script_id": "record_time"})
+            work, environment = manager._paths(definition["id"])
+            run = registry.claim_automation_run(definition["id"], "manual", "before-crash", 1,
+                                                str(work), str(environment))
+            registry.update_automation_run(run["id"], status="running")
+            manager._recover()
+            self.assertEqual(registry.get_automation_run(run["id"])["status"], "unknown")
+            self.assertEqual(len(registry.list_automation_runs(definition["id"])), 1)
+
+    def test_fall_back_hour_has_two_distinct_utc_schedule_keys(self):
+        from datetime import datetime, timezone
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            registry = Registry(root / "registry.db")
+            manager = AutomationManager(registry, Supervisor(registry, root, "missing"), root)
+            manager._launch_async = manager._launch
+            definition = manager.create({"name": "DST", "cron": "30 1 * * *", "timezone": "America/New_York",
+                                         "action": "script", "script_id": "record_time"})
+            points = [int(datetime(2024, 11, 3, hour, minute, tzinfo=timezone.utc).timestamp())
+                      for hour, minute in ((5, 29), (5, 30), (6, 29), (6, 30))]
+            registry._execute("UPDATE automations SET last_checked_utc=? WHERE id=?", (points[0], definition["id"]))
+            manager.tick(points[1])
+            registry._execute("UPDATE automations SET last_checked_utc=? WHERE id=?", (points[2], definition["id"]))
+            manager.tick(points[3])
+            runs = registry.list_automation_runs(definition["id"])
+            self.assertEqual({run["planned_at_utc"] for run in runs}, {points[1], points[3]})
+            manager.tick(points[3])
+            self.assertEqual(len(registry.list_automation_runs(definition["id"])), 2)
+
+    def test_signed_custom_delivery_deduplicates_per_automation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            secrets = root / "automation-webhooks.json"
+            secrets.write_text(json.dumps({"source-one": {"kind": "custom", "secret": "test-secret"}}))
+            secrets.chmod(0o600)
+            verifier = WebhookVerifier(secrets)
+            registry = Registry(root / "registry.db")
+            manager = AutomationManager(registry, Supervisor(registry, root, "missing"), root)
+            manager._launch_async = manager._launch
+            definitions = [manager.create({"name": name, "trigger_kind": "event", "event_source": "source-one",
+                                           "event_pattern": "issue.*", "event_filter": "title == 'Ready'",
+                                           "action": "script", "script_id": "record_time"}) for name in ("One", "Two")]
+            body = json.dumps({"event": "issue.opened", "payload": {"title": "Ready", "url": "https://example.test/1"}}).encode()
+            timestamp = str(int(time.time()))
+            signed = f"{timestamp}.delivery-one.".encode() + body
+            signature = "sha256=" + hmac.new(b"test-secret", signed, hashlib.sha256).hexdigest()
+            headers = {"X-AICenter-Delivery": "delivery-one", "X-AICenter-Timestamp": timestamp,
+                       "X-AICenter-Signature": signature}
+            with self.assertRaises(PermissionError):
+                verifier.verify("source-one", {**headers, "X-AICenter-Signature": "sha256=wrong"}, body)
+            self.assertEqual(registry.list_automation_runs(), [])
+            external_id, event_key, payload, digest = verifier.verify("source-one", headers, body)
+            first = manager.receive_event("source-one", external_id, event_key, payload, digest)
+            second = manager.receive_event("source-one", external_id, event_key, payload, digest)
+            self.assertEqual({run["automation_id"] for run in first}, {value["id"] for value in definitions})
+            self.assertEqual([run["id"] for run in first], [run["id"] for run in second])
+            self.assertEqual(len(registry.list_automation_runs()), 2)
+            with self.assertRaises(ValueError):
+                manager.receive_event("source-one", external_id, event_key, {"title": "Changed"}, "different")
+
+    def test_github_signature_and_event_mapping(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "automation-webhooks.json"
+            path.write_text(json.dumps({"github": {"kind": "github", "secret": "test-secret"}}))
+            path.chmod(0o600)
+            verifier = WebhookVerifier(path)
+            body = json.dumps({"action": "opened", "issue": {"title": "Issue", "html_url": "https://example.test/issues/1"},
+                               "repository": {"full_name": "owner/repo"}}).encode()
+            signature = "sha256=" + hmac.new(b"test-secret", body, hashlib.sha256).hexdigest()
+            external_id, event_key, payload, _ = verifier.verify("github", {"X-Hub-Signature-256": signature,
+                 "X-GitHub-Delivery": "delivery-two", "X-GitHub-Event": "issues"}, body)
+            self.assertEqual((external_id, event_key, payload["repository"]), ("delivery-two", "issues.opened", "owner/repo"))
+
+    def test_github_merge_requires_current_independent_review_and_checks(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config = root / "automation-connectors.json"
+            config.write_text(json.dumps({"api_base": "https://api.github.test", "repositories": {
+                "owner/repo": {"developer_credential_ref": "dev", "required_checks": ["unit"]}},
+                "credentials": {"dev": {"token": "dev-test", "repositories": ["owner/repo"], "operations": ["create_pr"]},
+                                "review": {"token": "review-test", "repositories": ["owner/repo"], "operations": ["review_pr"]},
+                                "merge": {"token": "merge-test", "repositories": ["owner/repo"], "operations": ["read", "merge_pr"]}}}))
+            config.chmod(0o600)
+            requests = []
+            head = ["a" * 40]
+            checks_ok = [True]
+            class Response:
+                def __init__(self, value): self.value = value
+                def __enter__(self): return self
+                def __exit__(self, *_): return False
+                def read(self, _limit): return json.dumps(self.value).encode()
+            def opener(request, timeout):
+                requests.append((request.get_method(), request.full_url))
+                if request.full_url.endswith("/pulls/7"):
+                    return Response({"head": {"sha": head[0]}, "base": {"ref": "main"}, "state": "open", "draft": False})
+                if "/check-runs" in request.full_url:
+                    return Response({"check_runs": [{"name": "unit", "status": "completed", "conclusion": "success" if checks_ok[0] else "failure"}]})
+                if "/protection" in request.full_url: return Response({"enabled": True})
+                if request.full_url.endswith("/merge"): return Response({"merged": True})
+                if request.full_url.endswith("/reviews"): return Response({"id": 12})
+                raise AssertionError(request.full_url)
+            registry = Registry(root / "registry.db")
+            connector = GitHubConnector(registry, config, opener)
+            manager = AutomationManager(registry, Supervisor(registry, root, "missing"), root, connector=connector)
+            merge_def = manager.create({"name": "Merge", "trigger_kind": "event", "event_source": "github",
+                "event_pattern": "pull_request.*", "action": "script", "script_id": "merge_guard",
+                "repository": "owner/repo", "credential_ref": "merge", "allowed_operations": ["merge_pr"]})
+            review_def = manager.create({"name": "Review", "trigger_kind": "event", "event_source": "github",
+                "event_pattern": "pull_request.*", "action": "prompt", "prompt": "Review", "repository": "owner/repo",
+                "credential_ref": "review", "allowed_operations": ["review_pr"], "output_operation": "review_pr"})
+            event = {"repository": "owner/repo", "number": 7}
+            merge_run = registry.claim_automation_run(merge_def["id"], "event", "merge-proof", 1,
+                str(root / "workspaces" / "automation" / merge_def["id"] / "work"),
+                str(root / "workspaces" / "automation" / merge_def["id"] / "env"), event)
+            review_run = registry.claim_automation_run(review_def["id"], "event", "review-proof", 1,
+                str(root / "workspaces" / "automation" / review_def["id"] / "work"),
+                str(root / "workspaces" / "automation" / review_def["id"] / "env"), event)
+            self.assertFalse(connector.merge_guard(merge_run)["merged"])
+            self.assertFalse(any(url.endswith("/merge") for _, url in requests))
+            connector.config["credentials"]["review"]["token"] = "dev-test"
+            with self.assertRaises(PermissionError):
+                connector.execute(review_run, "review_pr", {"number": 7, "head_sha": head[0], "verdict": "APPROVE"}, "same-token")
+            connector.config["credentials"]["review"]["token"] = "review-test"
+            connector.execute(review_run, "review_pr", {"number": 7, "head_sha": head[0], "verdict": "APPROVE", "body": "Reviewed"}, "review-1")
+            checks_ok[0] = False
+            self.assertFalse(connector.merge_guard(merge_run)["merged"])
+            checks_ok[0] = True
+            head[0] = "b" * 40
+            self.assertFalse(connector.merge_guard(merge_run)["merged"])
+            head[0] = "a" * 40
+            registry.update_automation_run(review_run["id"], status="unknown")
+            self.assertFalse(connector.merge_guard(merge_run)["merged"])
+            registry.update_automation_run(review_run["id"], status="completed")
+            result = connector.merge_guard(merge_run)
+            self.assertTrue(result["merged"])
+            self.assertEqual(sum(url.endswith("/merge") for _, url in requests), 1)
+            self.assertEqual(connector.merge_guard(merge_run)["operationId"], result["operationId"])
+            self.assertEqual(sum(url.endswith("/merge") for _, url in requests), 1)
+
+    def test_developer_git_metadata_stays_outside_model_workspace(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            bare = root / "remote.git"
+            seed = root / "seed"
+            subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+            subprocess.run(["git", "init", str(seed)], check=True, capture_output=True)
+            (seed / "README.md").write_text("base\n")
+            for args in (["git", "-C", str(seed), "add", "README.md"],
+                         ["git", "-C", str(seed), "-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-m", "base"],
+                         ["git", "-C", str(seed), "remote", "add", "origin", str(bare)],
+                         ["git", "-C", str(seed), "push", "origin", "HEAD:main"]):
+                subprocess.run(args, check=True, capture_output=True)
+            config = root / "automation-connectors.json"
+            config.write_text(json.dumps({"credentials": {"dev": {"token": "dummy-token", "repositories": ["owner/repo"],
+                "operations": ["read", "push_branch", "create_pr"]}}, "repositories": {"owner/repo": {"base_ref": "main"}}}))
+            config.chmod(0o600)
+            registry = Registry(root / "registry.db")
+            connector = GitHubConnector(registry, config)
+            connector._clone_url = lambda _repository: str(bare)
+            manager = AutomationManager(registry, Supervisor(registry, root, "missing"), root, connector=connector)
+            definition = manager.create({"name": "Dev", "cron": "0 3 * * *", "action": "prompt", "prompt": "Implement",
+                "repository": "owner/repo", "credential_ref": "dev", "allowed_operations": ["push_branch", "create_pr"],
+                "output_operation": "create_pr"})
+            work, environment = manager._paths(definition["id"])
+            run = registry.claim_automation_run(definition["id"], "manual", "proof", 1, str(work), str(environment))
+            manager._prepare_directories(run)
+            connector.prepare_workspace(run)
+            self.assertTrue((work / "README.md").exists())
+            self.assertFalse((work / ".git").is_dir())
+            self.assertTrue((root / "codex" / "default" / "automation-git" / definition["id"]).is_dir())
+            (work / "README.md").write_text("changed\n")
+            pushed = connector.execute(run, "push_branch", {}, "push-proof")
+            self.assertEqual(pushed["status"], "completed")
+            sha = subprocess.run(["git", "--git-dir", str(bare), "rev-parse", f"refs/heads/automation/{definition['id']}"],
+                                 check=True, capture_output=True, text=True).stdout.strip()
+            self.assertEqual(sha, pushed["result"]["headSha"])
+            self.assertEqual(connector.execute(run, "push_branch", {}, "push-proof")["id"], pushed["id"])
+
+    def test_pipeline_output_uses_declared_connector_operations(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            registry = Registry(root / "registry.db")
+            class Connector:
+                config = {"repositories": {"owner/repo": {"base_ref": "main", "ready_label": "ready"}}}
+                def __init__(self): self.calls = []
+                def execute(self, run, operation, parameters, operation_key):
+                    self.calls.append((run["id"], operation, parameters, operation_key))
+                    result = {"head": f"automation/{run['automation_id']}", "headSha": "a" * 40} if operation == "push_branch" else {}
+                    return {"id": f"op-{len(self.calls)}", "status": "completed", "result": result}
+                def read(self, *_): return {"head": {"sha": "a" * 40}}
+            connector = Connector()
+            manager = AutomationManager(registry, Supervisor(registry, root, "missing"), root, connector=connector)
+            cases = (("Triage", "comment_issue", ["comment_issue", "add_label"], {"body": "Criteria", "ready": True}),
+                     ("Develop", "create_pr", ["push_branch", "create_pr"], {"title": "Fix", "body": "Details"}),
+                     ("Review", "review_pr", ["review_pr"], {"verdict": "APPROVE", "body": "Looks good"}))
+            for name, output_operation, operations, output in cases:
+                definition = manager.create({"name": name, "trigger_kind": "event", "event_source": "github",
+                    "event_pattern": "*", "action": "prompt", "prompt": name, "repository": "owner/repo",
+                    "credential_ref": name.lower(), "allowed_operations": operations, "output_operation": output_operation})
+                work, environment = manager._paths(definition["id"])
+                run = registry.claim_automation_run(definition["id"], "event", f"event:{name}", 1,
+                    str(work), str(environment), {"repository": "owner/repo", "number": 7})
+                manager._complete_output_operation(run, {"id": f"turn-{name}", "items": [{"type": "agentMessage", "text": json.dumps(output)}]})
+                self.assertEqual(registry.get_automation_run(run["id"])["status"], "completed")
+            self.assertEqual([call[1] for call in connector.calls],
+                             ["comment_issue", "add_label", "push_branch", "create_pr", "review_pr"])
+            self.assertEqual(connector.calls[-1][2]["head_sha"], "a" * 40)
+            self.assertEqual(connector.calls[3][2]["base"], "main")
+            before = len(connector.calls)
+            run = registry.list_automation_runs()[0]
+            manager._complete_output_operation(run, {"id": "invalid", "items": [{"type": "agentMessage", "text": "not JSON"}]})
+            self.assertEqual(len(connector.calls), before)
+            self.assertEqual(registry.get_automation_run(run["id"])["status"], "failed")
+
     def test_command_idempotency_and_unknown_disposition(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -224,6 +521,16 @@ class RegistryTests(unittest.TestCase):
             self.assertEqual(config["shell_environment_policy"]["inherit"], "core")
             self.assertIn("DEEPSEEK_API_KEY", config["shell_environment_policy"]["exclude"])
             self.assertEqual(get_profile("survey").permission_config(str(cwd), root)["permissions"]["aicenter_workspace"]["filesystem"][str(cwd.resolve())], "read")
+            automation_work = root / "workspaces" / "automation" / "one" / "work"
+            automation_env = root / "workspaces" / "automation" / "one" / "env"
+            automation_work.mkdir(parents=True)
+            automation_env.mkdir(parents=True)
+            automation_fs = profile.permission_config(str(automation_work), root, str(automation_env))["permissions"]["aicenter_workspace"]["filesystem"]
+            self.assertEqual(automation_fs[str(automation_work.resolve())], "write")
+            self.assertEqual(automation_fs[str(automation_env.resolve())], "write")
+            self.assertNotIn(str(root / "workspaces" / "automation" / "two"), automation_fs)
+            with self.assertRaises(ValueError):
+                profile.permission_config(str(automation_work), root, str(root / "workspaces" / "automation" / "two" / "env"))
 
     def test_event_hub_drops_slow_client_without_blocking(self):
         class SlowSocket:

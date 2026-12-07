@@ -15,11 +15,13 @@
   <div class="app-shell">
     <nav class="rail" aria-label="主页导航">
       <button id="home" class="icon-button rail-home" type="button" title="主页" aria-label="主页"><i data-lucide="house"></i></button>
+      <button id="automation-nav" class="icon-button" type="button" title="Automation" aria-label="Automation"><i data-lucide="clock-3"></i></button>
     </nav>
     <aside id="sidebar" class="sidebar" aria-label="项目和聊天">
       <div class="sidebar-top">
         <div class="sidebar-brand">Codex <span>AICenter</span></div>
         <button id="new-chat" class="new-chat" type="button"><i data-lucide="square-pen"></i><span>新聊天</span></button>
+        <button id="automation-sidebar" class="new-chat automation-sidebar" type="button"><i data-lucide="clock-3"></i><span>Automation</span></button>
       </div>
       <div class="sidebar-scroll">
         <div class="section-heading"><span>项目</span><button id="new-project" class="icon-button" type="button" title="新建项目" aria-label="新建项目"><i data-lucide="plus"></i></button></div>
@@ -30,6 +32,10 @@
       <div id="sidebar-resizer" class="sidebar-resizer" role="separator" aria-label="调整侧栏宽度" aria-orientation="vertical" aria-controls="sidebar" aria-valuemin="220" aria-valuemax="520" aria-valuenow="278" tabindex="0" title="拖动调整侧栏宽度，双击恢复默认"></div>
     </aside>
     <main class="main-panel">
+      <section id="automation-view" class="automation-view" hidden>
+        <header class="automation-header"><button id="automation-close" type="button" class="icon-button" title="返回聊天" aria-label="返回聊天"><i data-lucide="arrow-left"></i></button><div><h1>Automation</h1><span id="automation-health"></span></div><button id="automation-new" type="button" class="automation-create"><i data-lucide="plus"></i>新建</button></header>
+        <div class="automation-content"><div id="automation-list"></div><aside id="automation-detail" class="automation-detail"></aside></div>
+      </section>
       <header class="chat-header">
         <div class="header-left">
           <button id="toggle-sidebar" class="icon-button" type="button" title="切换侧栏" aria-label="切换侧栏"><i data-lucide="panel-left"></i></button>
@@ -59,5 +65,6 @@
     </main>
   </div>
   <dialog id="project-dialog" class="project-dialog"><form id="project-form"><h2>新建项目</h2><label for="project-name">项目名称</label><input id="project-name" required maxlength="80"><div class="dialog-actions"><button id="cancel-project" type="button">取消</button><button type="submit">创建</button></div></form></dialog>
+  <dialog id="automation-dialog" class="project-dialog automation-dialog"><form id="automation-form"><h2>新建 Automation</h2><label for="automation-name">名称</label><input id="automation-name" required maxlength="80"><label for="automation-project">项目</label><select id="automation-project"><option value="">独立</option></select><label for="automation-trigger">触发</label><select id="automation-trigger"><option value="schedule">定时</option><option value="event">事件</option></select><div id="automation-schedule-fields"><label for="automation-cron">Cron</label><input id="automation-cron" value="0 9 * * 1-5"><label for="automation-timezone">时区</label><input id="automation-timezone" value="Asia/Shanghai"></div><div id="automation-event-fields" hidden><label for="automation-source">事件来源</label><input id="automation-source" placeholder="github"><label for="automation-pattern">事件名</label><input id="automation-pattern" placeholder="issues.opened"><label for="automation-filter">过滤条件</label><input id="automation-filter" placeholder="label == 'ready'"></div><label for="automation-action">动作</label><select id="automation-action"><option value="prompt">Prompt</option><option value="script">Script</option></select><div id="automation-prompt-fields"><label for="automation-prompt">Prompt</label><textarea id="automation-prompt" rows="4"></textarea><label for="automation-output-operation">完成后操作</label><select id="automation-output-operation"><option value="">无</option><option value="comment_issue">评论 issue</option><option value="create_pr">推分支并开 PR</option><option value="review_pr">审查 PR</option></select></div><div id="automation-script-fields" hidden><label for="automation-script">脚本</label><select id="automation-script"><option value="record_time">记录时间</option><option value="merge_guard">检查并合并 PR</option></select></div><label for="automation-profile">Profile</label><select id="automation-profile"><option value="code">code</option><option value="ops">ops</option><option value="survey">survey</option></select><label for="automation-repository">仓库</label><input id="automation-repository" placeholder="owner/repo"><label for="automation-credential">凭证引用</label><input id="automation-credential" placeholder="review"><fieldset class="automation-operation-list"><legend>允许的连接器操作</legend><label><input type="checkbox" value="comment_issue">评论 issue</label><label><input type="checkbox" value="add_label">添加标签</label><label><input type="checkbox" value="push_branch">推送分支</label><label><input type="checkbox" value="create_pr">开 PR</label><label><input type="checkbox" value="review_pr">审查 PR</label><label><input type="checkbox" value="merge_pr">合并 PR</label></fieldset><div class="dialog-actions"><button id="automation-cancel" type="button">取消</button><button type="submit">创建</button></div></form></dialog>
 </body>
 </html>

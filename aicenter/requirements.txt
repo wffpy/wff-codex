@@ -1,1 +1,2 @@
-# AICenter intentionally has no third-party runtime dependencies.
+croniter==6.0.0
+jmespath==1.0.1

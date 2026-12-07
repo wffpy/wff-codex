@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 
 from .gateway import Gateway
+from .automation import AutomationManager
+from .connectors import GitHubConnector
 from .remote import RemoteManager
 from .storage import Registry
 from .supervisor import Supervisor
@@ -48,8 +50,12 @@ def main() -> None:
         import json
         remote_hosts = json.loads(hosts_file.read_text())
     remote = RemoteManager(registry, remote_hosts)
-    gateway = Gateway(root, registry, supervisor, remote, Path(__file__).parent / "web")
+    connector = GitHubConnector(registry, root / "automation-connectors.json")
+    automations = AutomationManager(registry, supervisor, root, connector=connector)
+    gateway = Gateway(root, registry, supervisor, remote, Path(__file__).parent / "web", automations)
+    automations.broadcast = gateway.events.broadcast
     supervisor.start()
+    automations.start()
     server = gateway.serve(args.host, args.port)
     print(f"AICenter listening on http://{args.host}:{args.port} ({PROTOCOL['codexRevision']})")
     try:
@@ -58,6 +64,7 @@ def main() -> None:
         pass
     finally:
         server.shutdown()
+        automations.stop()
         supervisor.stop()
 
 

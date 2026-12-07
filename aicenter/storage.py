@@ -131,11 +131,100 @@ class Registry:
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS automations (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    version INTEGER NOT NULL,
+                    enabled INTEGER NOT NULL,
+                    archived INTEGER NOT NULL DEFAULT 0,
+                    project_id TEXT,
+                    profile TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    cron TEXT NOT NULL,
+                    timezone TEXT NOT NULL,
+                    prompt TEXT,
+                    script_id TEXT,
+                    trigger_kind TEXT NOT NULL DEFAULT 'schedule',
+                    event_source TEXT,
+                    event_pattern TEXT,
+                    event_filter TEXT,
+                    repository TEXT,
+                    credential_ref TEXT,
+                    allowed_operations TEXT NOT NULL DEFAULT '[]',
+                    output_operation TEXT,
+                    last_checked_utc INTEGER NOT NULL,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS automation_runs (
+                    id TEXT PRIMARY KEY,
+                    automation_id TEXT NOT NULL,
+                    version INTEGER NOT NULL,
+                    trigger_kind TEXT NOT NULL,
+                    trigger_key TEXT NOT NULL,
+                    planned_at_utc INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    definition TEXT NOT NULL,
+                    thread_id TEXT,
+                    command_id TEXT,
+                    workspace TEXT NOT NULL,
+                    environment TEXT NOT NULL,
+                    result TEXT,
+                    error TEXT,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    UNIQUE(automation_id,version,trigger_key),
+                    FOREIGN KEY(automation_id) REFERENCES automations(id)
+                );
+                CREATE TABLE IF NOT EXISTS automation_deliveries (
+                    source TEXT NOT NULL,
+                    external_id TEXT NOT NULL,
+                    body_sha256 TEXT NOT NULL,
+                    event_key TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    received_at REAL NOT NULL,
+                    PRIMARY KEY(source,external_id)
+                );
+                CREATE TABLE IF NOT EXISTS connector_operations (
+                    id TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL,
+                    operation_key TEXT NOT NULL,
+                    operation TEXT NOT NULL,
+                    repository TEXT NOT NULL,
+                    parameters TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    result TEXT,
+                    error TEXT,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    UNIQUE(run_id,operation_key)
+                );
+                CREATE TABLE IF NOT EXISTS automation_reviews (
+                    repository TEXT NOT NULL,
+                    pull_number INTEGER NOT NULL,
+                    head_sha TEXT NOT NULL,
+                    run_id TEXT NOT NULL,
+                    credential_ref TEXT NOT NULL,
+                    verdict TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    PRIMARY KEY(repository,pull_number,head_sha,run_id)
+                );
                 """
             )
             columns = {row[1] for row in self.db.execute("PRAGMA table_info(threads)").fetchall()}
             if "project_id" not in columns:
                 self.db.execute("ALTER TABLE threads ADD COLUMN project_id TEXT")
+            if "automation_id" not in columns:
+                self.db.execute("ALTER TABLE threads ADD COLUMN automation_id TEXT")
+            if "automation_run_id" not in columns:
+                self.db.execute("ALTER TABLE threads ADD COLUMN automation_run_id TEXT")
+            automation_columns = {row[1] for row in self.db.execute("PRAGMA table_info(automations)").fetchall()}
+            for name, sql_type in (("trigger_kind", "TEXT NOT NULL DEFAULT 'schedule'"), ("event_source", "TEXT"),
+                                   ("event_pattern", "TEXT"), ("event_filter", "TEXT"),
+                                   ("repository", "TEXT"), ("credential_ref", "TEXT"),
+                                   ("allowed_operations", "TEXT NOT NULL DEFAULT '[]'"), ("output_operation", "TEXT")):
+                if name not in automation_columns:
+                    self.db.execute(f"ALTER TABLE automations ADD COLUMN {name} {sql_type}")
             project_columns = {row[1] for row in self.db.execute("PRAGMA table_info(projects)").fetchall()}
             if "workspace" not in project_columns:
                 self.db.execute("ALTER TABLE projects ADD COLUMN workspace TEXT")
@@ -170,12 +259,12 @@ class Registry:
             (entity_type, entity_id, action, json.dumps(payload, ensure_ascii=True), now()),
         )
 
-    def create_thread(self, workspace: str, profile: str, runtime_group: str = "default", mode: str = "online", parent_thread_id: str | None = None, thread_id: str | None = None, title: str = "New chat", project_id: str | None = None) -> dict[str, Any]:
+    def create_thread(self, workspace: str, profile: str, runtime_group: str = "default", mode: str = "online", parent_thread_id: str | None = None, thread_id: str | None = None, title: str = "New chat", project_id: str | None = None, automation_id: str | None = None, automation_run_id: str | None = None) -> dict[str, Any]:
         thread_id = thread_id or str(uuid.uuid4())
         timestamp = now()
         self._execute(
-            "INSERT INTO threads(id,title,workspace,runtime_group,profile,status,mode,project_id,parent_thread_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-            (thread_id, title, workspace, runtime_group, profile, "created", mode, project_id, parent_thread_id, timestamp, timestamp),
+            "INSERT INTO threads(id,title,workspace,runtime_group,profile,status,mode,project_id,parent_thread_id,automation_id,automation_run_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (thread_id, title, workspace, runtime_group, profile, "created", mode, project_id, parent_thread_id, automation_id, automation_run_id, timestamp, timestamp),
         )
         self.audit("thread", thread_id, "created", {"workspace": workspace, "profile": profile})
         return self.get_thread(thread_id)  # type: ignore[return-value]
@@ -210,6 +299,225 @@ class Registry:
         with self._lock:
             rows = self.db.execute("SELECT * FROM projects ORDER BY updated_at DESC").fetchall()
         return [dict(row) for row in rows]
+
+    @staticmethod
+    def _automation_row(row: sqlite3.Row | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        value = dict(row)
+        value["enabled"] = bool(value["enabled"])
+        value["archived"] = bool(value["archived"])
+        value["allowed_operations"] = json.loads(value["allowed_operations"] or "[]")
+        return value
+
+    @staticmethod
+    def _run_row(row: sqlite3.Row | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        value = dict(row)
+        value["definition"] = json.loads(value["definition"])
+        value["result"] = json.loads(value["result"]) if value["result"] else None
+        return value
+
+    def create_automation(self, data: dict[str, Any], checked_utc: int) -> dict[str, Any]:
+        automation_id = str(uuid.uuid4())
+        timestamp = now()
+        self._execute(
+            """INSERT INTO automations(id,name,version,enabled,project_id,profile,action,cron,timezone,prompt,script_id,
+               trigger_kind,event_source,event_pattern,event_filter,repository,credential_ref,allowed_operations,output_operation,
+               last_checked_utc,created_at,updated_at)
+               VALUES(?,?,1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (automation_id, data["name"], int(data.get("enabled", True)), data.get("project_id"), data["profile"],
+             data["action"], data["cron"], data["timezone"], data.get("prompt"), data.get("script_id"),
+             data.get("trigger_kind", "schedule"), data.get("event_source"), data.get("event_pattern"),
+             data.get("event_filter"), data.get("repository"), data.get("credential_ref"),
+             json.dumps(data.get("allowed_operations", [])), data.get("output_operation"), checked_utc, timestamp, timestamp),
+        )
+        self.audit("automation", automation_id, "created", {"version": 1, "name": data["name"]})
+        return self.get_automation(automation_id)  # type: ignore[return-value]
+
+    def get_automation(self, automation_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self.db.execute("SELECT * FROM automations WHERE id=?", (automation_id,)).fetchone()
+        return self._automation_row(row)
+
+    def list_automations(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self.db.execute("SELECT * FROM automations WHERE archived=0 ORDER BY updated_at DESC").fetchall()
+        return [self._automation_row(row) for row in rows]  # type: ignore[misc]
+
+    def record_automation_delivery(self, source: str, external_id: str, body_sha256: str,
+                                   event_key: str, payload: dict[str, Any]) -> dict[str, Any]:
+        with self._lock, self.db:
+            existing = self.db.execute("SELECT * FROM automation_deliveries WHERE source=? AND external_id=?",
+                                       (source, external_id)).fetchone()
+            if existing:
+                if existing["body_sha256"] != body_sha256:
+                    raise ValueError("delivery id already used for different content")
+                return {**dict(existing), "payload": json.loads(existing["payload"]), "duplicate": True}
+            self.db.execute("INSERT INTO automation_deliveries(source,external_id,body_sha256,event_key,payload,received_at) VALUES(?,?,?,?,?,?)",
+                            (source, external_id, body_sha256, event_key, json.dumps(payload, ensure_ascii=True), now()))
+        return {"source": source, "external_id": external_id, "event_key": event_key,
+                "payload": payload, "duplicate": False}
+
+    def set_automation_enabled(self, automation_id: str, enabled: bool, checked_utc: int) -> dict[str, Any]:
+        with self._lock, self.db:
+            row = self.db.execute("SELECT archived FROM automations WHERE id=?", (automation_id,)).fetchone()
+            if not row or row["archived"]:
+                raise ValueError("automation not found")
+            self.db.execute("UPDATE automations SET enabled=?,last_checked_utc=?,updated_at=? WHERE id=?",
+                            (int(enabled), checked_utc, now(), automation_id))
+        self.audit("automation", automation_id, "enabled" if enabled else "disabled", {})
+        return self.get_automation(automation_id)  # type: ignore[return-value]
+
+    def archive_automation(self, automation_id: str) -> dict[str, Any]:
+        with self._lock, self.db:
+            row = self.db.execute("SELECT archived FROM automations WHERE id=?", (automation_id,)).fetchone()
+            if not row or row["archived"]:
+                raise ValueError("automation not found")
+            self.db.execute("UPDATE automations SET enabled=0,archived=1,updated_at=? WHERE id=?", (now(), automation_id))
+        self.audit("automation", automation_id, "archived", {})
+        return self.get_automation(automation_id)  # type: ignore[return-value]
+
+    def update_automation_cursor(self, automation_id: str, version: int, checked_utc: int) -> None:
+        self._execute("UPDATE automations SET last_checked_utc=MAX(last_checked_utc,?) WHERE id=? AND version=?",
+                      (checked_utc, automation_id, version))
+
+    def claim_automation_run(self, automation_id: str, trigger_kind: str, trigger_key: str, planned_at_utc: int,
+                             workspace: str, environment: str, event: dict[str, Any] | None = None) -> dict[str, Any]:
+        with self._lock, self.db:
+            automation = self.db.execute("SELECT * FROM automations WHERE id=?", (automation_id,)).fetchone()
+            if not automation or automation["archived"] or not automation["enabled"]:
+                raise ValueError("automation is disabled or archived")
+            existing = self.db.execute(
+                "SELECT * FROM automation_runs WHERE automation_id=? AND version=? AND trigger_key=?",
+                (automation_id, automation["version"], trigger_key),
+            ).fetchone()
+            if existing:
+                return self._run_row(existing)  # type: ignore[return-value]
+            active = self.db.execute(
+                "SELECT id FROM automation_runs WHERE automation_id=? AND status IN ('accepted','starting','running','waiting_approval','unknown','abandoned') LIMIT 1",
+                (automation_id,),
+            ).fetchone()
+            definition = {key: automation[key] for key in ("name", "project_id", "profile", "action", "cron", "timezone", "prompt", "script_id",
+                                                              "trigger_kind", "event_source", "event_pattern", "event_filter",
+                                                              "repository", "credential_ref", "output_operation")}
+            definition["allowed_operations"] = json.loads(automation["allowed_operations"] or "[]")
+            if event is not None:
+                definition["event"] = event
+            run_id = str(uuid.uuid4())
+            timestamp = now()
+            status = "skipped" if active else "accepted"
+            self.db.execute(
+                """INSERT INTO automation_runs(id,automation_id,version,trigger_kind,trigger_key,planned_at_utc,status,definition,
+                   thread_id,command_id,workspace,environment,error,created_at,updated_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (run_id, automation_id, automation["version"], trigger_kind, trigger_key, planned_at_utc, status,
+                 json.dumps(definition, ensure_ascii=True), str(uuid.uuid4()) if status == "accepted" and definition["action"] == "prompt" else None,
+                 str(uuid.uuid4()) if status == "accepted" and definition["action"] == "prompt" else None,
+                 workspace, environment, "previous run still owns the workspace" if active else None, timestamp, timestamp),
+            )
+        self.audit("automation_run", run_id, "claimed", {"status": status, "triggerKey": trigger_key})
+        return self.get_automation_run(run_id)  # type: ignore[return-value]
+
+    def get_automation_run(self, run_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self.db.execute("SELECT * FROM automation_runs WHERE id=?", (run_id,)).fetchone()
+        return self._run_row(row)
+
+    def list_automation_runs(self, automation_id: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        with self._lock:
+            if automation_id:
+                rows = self.db.execute("SELECT * FROM automation_runs WHERE automation_id=? ORDER BY created_at DESC LIMIT ?", (automation_id, limit)).fetchall()
+            else:
+                rows = self.db.execute("SELECT * FROM automation_runs ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
+        return [self._run_row(row) for row in rows]  # type: ignore[misc]
+
+    def runs_for_delivery(self, source: str, external_id: str) -> list[dict[str, Any]]:
+        trigger_key = f"event:{source}:{external_id}"
+        with self._lock:
+            rows = self.db.execute("SELECT * FROM automation_runs WHERE trigger_key=? ORDER BY created_at", (trigger_key,)).fetchall()
+        return [self._run_row(row) for row in rows]  # type: ignore[misc]
+
+    def active_automation_runs(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self.db.execute("SELECT * FROM automation_runs WHERE status IN ('accepted','starting','running','waiting_approval') ORDER BY created_at").fetchall()
+        return [self._run_row(row) for row in rows]  # type: ignore[misc]
+
+    def claim_automation_start(self, run_id: str) -> bool:
+        with self._lock, self.db:
+            result = self.db.execute("UPDATE automation_runs SET status='starting',updated_at=? WHERE id=? AND status='accepted'", (now(), run_id))
+            return result.rowcount == 1
+
+    def claim_automation_script(self, run_id: str) -> bool:
+        with self._lock, self.db:
+            result = self.db.execute("UPDATE automation_runs SET status='running',updated_at=? WHERE id=? AND status='starting'", (now(), run_id))
+            return result.rowcount == 1
+
+    def update_automation_run(self, run_id: str, **fields: Any) -> dict[str, Any] | None:
+        allowed = {"status", "result", "error"}
+        changes = {key: value for key, value in fields.items() if key in allowed}
+        if not changes:
+            return self.get_automation_run(run_id)
+        if "result" in changes:
+            changes["result"] = json.dumps(changes["result"], ensure_ascii=True) if changes["result"] is not None else None
+        changes["updated_at"] = now()
+        clause = ",".join(f"{key}=?" for key in changes)
+        self._execute(f"UPDATE automation_runs SET {clause} WHERE id=?", tuple(changes.values()) + (run_id,))
+        return self.get_automation_run(run_id)
+
+    def claim_connector_operation(self, run_id: str, operation_key: str, operation: str,
+                                  repository: str, parameters: dict[str, Any]) -> dict[str, Any]:
+        with self._lock, self.db:
+            existing = self.db.execute("SELECT * FROM connector_operations WHERE run_id=? AND operation_key=?",
+                                       (run_id, operation_key)).fetchone()
+            if existing:
+                value = dict(existing)
+                if (value["operation"] != operation or value["repository"] != repository or
+                        json.loads(value["parameters"]) != parameters):
+                    raise ValueError("operation key already used with different parameters")
+                return value
+            operation_id = str(uuid.uuid4())
+            timestamp = now()
+            self.db.execute("INSERT INTO connector_operations(id,run_id,operation_key,operation,repository,parameters,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                            (operation_id, run_id, operation_key, operation, repository,
+                             json.dumps(parameters, ensure_ascii=True), "accepted", timestamp, timestamp))
+        return self.get_connector_operation(operation_id)  # type: ignore[return-value]
+
+    def get_connector_operation(self, operation_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self.db.execute("SELECT * FROM connector_operations WHERE id=?", (operation_id,)).fetchone()
+        if row is None:
+            return None
+        value = dict(row)
+        value["parameters"] = json.loads(value["parameters"])
+        value["result"] = json.loads(value["result"]) if value["result"] else None
+        return value
+
+    def update_connector_operation(self, operation_id: str, status: str, result: Any = None,
+                                   error: str | None = None) -> dict[str, Any]:
+        self._execute("UPDATE connector_operations SET status=?,result=?,error=?,updated_at=? WHERE id=?",
+                      (status, json.dumps(result, ensure_ascii=True) if result is not None else None,
+                       error, now(), operation_id))
+        return self.get_connector_operation(operation_id)  # type: ignore[return-value]
+
+    def record_review(self, repository: str, pull_number: int, head_sha: str, run_id: str,
+                      credential_ref: str, verdict: str) -> None:
+        self._execute("INSERT OR REPLACE INTO automation_reviews(repository,pull_number,head_sha,run_id,credential_ref,verdict,created_at) VALUES(?,?,?,?,?,?,?)",
+                      (repository, pull_number, head_sha, run_id, credential_ref, verdict, now()))
+
+    def matching_reviews(self, repository: str, pull_number: int, head_sha: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self.db.execute("SELECT * FROM automation_reviews WHERE repository=? AND pull_number=? AND head_sha=?",
+                                   (repository, pull_number, head_sha)).fetchall()
+        return [dict(row) for row in rows]
+
+    def unknown_runs_for_pull(self, repository: str, pull_number: int) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self.db.execute("SELECT * FROM automation_runs WHERE status='unknown'").fetchall()
+        return [run for row in rows if (run := self._run_row(row)) and
+                run["definition"].get("event", {}).get("repository") == repository and
+                run["definition"].get("event", {}).get("number") == pull_number]
 
     def update_thread(self, thread_id: str, **fields: Any) -> dict[str, Any] | None:
         allowed = {"title", "codex_thread_id", "status", "profile", "mode", "workspace", "project_id", "parent_thread_id"}

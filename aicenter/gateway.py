@@ -26,6 +26,7 @@ from .requests import can_accept
 from .requests import response_for
 from .storage import Registry
 from .supervisor import ConflictError, Supervisor
+from .webhooks import MAX_BODY, WebhookVerifier
 
 
 class EventHub:
@@ -131,12 +132,14 @@ def same_origin(origin: str | None, host: str, scheme: str) -> bool:
 
 
 class Gateway:
-    def __init__(self, root: Path, registry: Registry, supervisor: Supervisor, remote: RemoteManager, static_dir: Path):
+    def __init__(self, root: Path, registry: Registry, supervisor: Supervisor, remote: RemoteManager, static_dir: Path, automations: Any = None):
         self.root = root
         self.registry = registry
         self.supervisor = supervisor
         self.remote = remote
         self.static_dir = static_dir
+        self.automations = automations
+        self.webhooks = WebhookVerifier(root / "automation-webhooks.json")
         self.events = EventHub()
         self.supervisor.broadcast = self.events.broadcast
 
@@ -196,6 +199,7 @@ class Gateway:
                         "version": __version__,
                         "runtime": gateway.supervisor.runtime is not None and gateway.supervisor.runtime.healthy(),
                         "runtimeError": gateway.supervisor.runtime_error or (gateway.supervisor.runtime._reader_error if gateway.supervisor.runtime else None),
+                        "automationError": gateway.automations.last_error if gateway.automations else None,
                         "codexBin": gateway.supervisor.codex_bin,
                         "protocol": PROTOCOL,
                     })
@@ -205,6 +209,22 @@ class Gateway:
                     return
                 if path == "/api/v1/projects":
                     self._json(200, {"data": gateway.registry.list_projects()})
+                    return
+                if path == "/api/v1/automations":
+                    self._json(200, {"data": gateway.registry.list_automations()})
+                    return
+                if path.startswith("/api/v1/automations/"):
+                    parts = path.split("/")
+                    automation = gateway.registry.get_automation(parts[4])
+                    if not automation:
+                        self._json(404, {"error": "automation not found"})
+                        return
+                    self._json(200, {"automation": automation,
+                                     "runs": gateway.registry.list_automation_runs(automation["id"])})
+                    return
+                if path.startswith("/api/v1/automation-runs/"):
+                    run = gateway.registry.get_automation_run(path.rsplit("/", 1)[-1])
+                    self._json(200 if run else 404, run or {"error": "run not found"})
                     return
                 if path.startswith("/api/v1/threads/"):
                     parts = path.split("/")
@@ -328,10 +348,25 @@ class Gateway:
                 self._json(404, {"error": "not found"})
 
             def do_POST(self) -> None:
-                if not self._same_origin():
+                if not self.path.startswith("/api/v1/webhooks/") and not self._same_origin():
                     self._json(403, {"error": "cross-origin request denied"})
                     return
                 try:
+                    if self.path.startswith("/api/v1/webhooks/"):
+                        if not gateway.automations:
+                            self._json(503, {"error": "automation scheduler unavailable"})
+                            return
+                        source = self.path[len("/api/v1/webhooks/"):]
+                        length = int(self.headers.get("Content-Length", "0"))
+                        if length <= 0 or length > MAX_BODY:
+                            self._json(413, {"error": "webhook body is empty or too large"})
+                            return
+                        raw = self.rfile.read(length)
+                        external_id, event_key, payload, digest = gateway.webhooks.verify(source, self.headers, raw)
+                        runs = gateway.automations.receive_event(source, external_id, event_key, payload, digest)
+                        self._json(202, {"source": source, "externalId": external_id,
+                                         "runs": [{"id": run["id"], "status": run["status"]} for run in runs]})
+                        return
                     body = self._body()
                     if self.path in ("/api/v1/commands", "/commands"):
                         result = gateway.supervisor.submit(body)
@@ -345,6 +380,27 @@ class Gateway:
                         gateway.events.broadcast({"kind": "registry/changed"})
                         self._json(201, project)
                         return
+                    if self.path == "/api/v1/automations":
+                        if not gateway.automations:
+                            self._json(503, {"error": "automation scheduler unavailable"})
+                            return
+                        self._json(201, gateway.automations.create(body))
+                        return
+                    if self.path.startswith("/api/v1/automations/"):
+                        if not gateway.automations:
+                            self._json(503, {"error": "automation scheduler unavailable"})
+                            return
+                        parts = self.path.split("/")
+                        if len(parts) == 6 and parts[5] == "run":
+                            result = gateway.automations.run_now(parts[4])
+                            self._json(202 if result["status"] == "accepted" else 409, result)
+                            return
+                        if len(parts) == 6 and parts[5] == "enabled":
+                            self._json(200, gateway.automations.set_enabled(parts[4], body.get("enabled")))
+                            return
+                        if len(parts) == 6 and parts[5] == "archive":
+                            self._json(200, gateway.automations.archive(parts[4]))
+                            return
                     if self.path.startswith("/api/v1/commands/") and self.path.endswith("/disposition"):
                         command_id = self.path.split("/")[4]
                         self._json(200, gateway.supervisor.disposition(command_id, body))
@@ -412,7 +468,7 @@ class Gateway:
                     self._json(404, {"error": "not found"})
                 except ConflictError as exc:
                     self._json(409, {"error": str(exc)})
-                except (ValueError, KeyError) as exc:
+                except (ValueError, KeyError, json.JSONDecodeError) as exc:
                     self._json(400, {"error": str(exc)})
                 except PermissionError as exc:
                     self._json(403, {"error": str(exc)})
