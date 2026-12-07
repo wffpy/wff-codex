@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AICenter</title>
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; background: #111827; color: #e5e7eb; }
+    header { padding: 18px 24px; border-bottom: 1px solid #374151; display: flex; gap: 18px; align-items: center; }
+    header strong { font-size: 20px; }
+    main { display: grid; grid-template-columns: 280px 1fr; min-height: calc(100vh - 65px); }
+    aside { border-right: 1px solid #374151; padding: 16px; }
+    #threads button { display: block; width: 100%; text-align: left; margin: 6px 0; padding: 10px; background: #1f2937; border: 1px solid #374151; border-radius: 5px; color: inherit; cursor: pointer; }
+    section { display: flex; flex-direction: column; min-width: 0; }
+    #messages { flex: 1; padding: 24px; overflow: auto; }
+    .message { margin: 0 0 16px; padding: 12px 14px; border-left: 3px solid #60a5fa; white-space: pre-wrap; }
+    .event { border-color: #9ca3af; color: #9ca3af; font-size: 13px; }
+    form { border-top: 1px solid #374151; padding: 16px; display: flex; gap: 10px; }
+    textarea { flex: 1; resize: vertical; min-height: 54px; background: #1f2937; color: inherit; border: 1px solid #4b5563; border-radius: 5px; padding: 10px; }
+    button[type=submit] { background: #2563eb; color: white; border: 0; border-radius: 5px; padding: 0 20px; cursor: pointer; }
+    select { background: #1f2937; color: inherit; border: 1px solid #4b5563; border-radius: 4px; padding: 6px; }
+    @media (max-width: 720px) { main { grid-template-columns: 1fr; } aside { border-right: 0; border-bottom: 1px solid #374151; } }
+  </style>
+</head>
+<body>
+  <header><strong>AICenter</strong><span id="status">连接中...</span><select id="mode"><option value="online">online</option><option value="local">local</option></select><select id="profile"><option>code</option><option>ops</option><option>survey</option></select></header>
+  <main><aside><button id="new">新建 chat</button><div id="threads"></div></aside><section><div id="messages"></div><form id="form"><textarea id="text" placeholder="输入任务..."></textarea><button type="submit">发送</button></form></section></main>
+  <script>
+    const api = '/api/v1'; let selected = null; const messages = document.querySelector('#messages');
+    function add(text, cls='message') { const el=document.createElement('div'); el.className=cls; el.textContent=text; messages.appendChild(el); messages.scrollTop=messages.scrollHeight; }
+    async function loadThreads() { const r=await fetch(api+'/threads'); const data=await r.json(); const root=document.querySelector('#threads'); root.innerHTML=''; data.data.forEach(t=>{const b=document.createElement('button'); b.textContent=(t.title||'New chat')+' · '+t.status; b.onclick=()=>{selected=t.id; messages.innerHTML=''; add('thread '+t.id+'\nworkspace: '+t.workspace,'event');}; root.appendChild(b);}); }
+    document.querySelector('#new').onclick=()=>{ selected=null; messages.innerHTML=''; add('已准备新 chat','event'); };
+    document.querySelector('#form').onsubmit=async e=>{e.preventDefault(); const box=document.querySelector('#text'); const text=box.value.trim(); if(!text)return; add('你: '+text); box.value=''; const body={text,profile:document.querySelector('#profile').value,source:'web'}; if(selected)body.thread_id=selected; const r=await fetch(api+'/commands',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}); const data=await r.json(); if(data.thread_id)selected=data.thread_id; add('command '+data.id+' · '+data.status,'event'); loadThreads();};
+    const ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+api+'/events/ws'); ws.onopen=()=>document.querySelector('#status').textContent='已连接'; ws.onclose=()=>document.querySelector('#status').textContent='已断开'; ws.onmessage=e=>{const event=JSON.parse(e.data); const p=event.payload||event; if(!p)return; if(p.command) add('command: '+(p.command.status||'updated'),'event'); else add(JSON.stringify(p),'event'); loadThreads();};
+    loadThreads();
+  </script>
+</body>
+</html>

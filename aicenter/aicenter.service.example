@@ -1,0 +1,22 @@
+[Unit]
+Description=AICenter Codex control plane
+After=network-online.target
+
+[Service]
+Type=simple
+User=aicenter
+Group=aicenter
+WorkingDirectory=/srv/aicenter/aicenter
+Environment=AICENTER_ROOT=/srv/aicenter
+Environment=AICENTER_CODEX_BIN=/usr/local/bin/codex
+ExecStart=/usr/bin/python3 -m aicenter --host 127.0.0.1 --port 8787
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/srv/aicenter
+
+[Install]
+WantedBy=multi-user.target
