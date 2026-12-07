@@ -1,0 +1,777 @@
+const $ = id => document.getElementById(id);
+const API = '/api/v1';
+const PROFILE_BOUNDARIES = {
+  code: '当前目录的代码与命令',
+  ops: '当前目录与已登记主机',
+  survey: '只读调查',
+};
+
+const state = {
+  selected: localStorage.getItem('aicenter.thread') || null,
+  draftProject: null,
+  thread: null,
+  threads: [],
+  projects: [],
+  items: new Map(),
+  commands: [],
+  requests: [],
+  cursor: null,
+  epoch: 1,
+  lastSeq: 0,
+  activeTurnId: null,
+  ws: null,
+  runtime: false,
+  search: '',
+  openProjects: JSON.parse(localStorage.getItem('aicenter.openProjects') || '{}'),
+  expandedProjects: {},
+  scrollPositions: JSON.parse(localStorage.getItem('aicenter.scrollPositions') || '{}'),
+  visited: JSON.parse(sessionStorage.getItem('aicenter.visited') || '[]'),
+  visitIndex: Number(sessionStorage.getItem('aicenter.visitIndex') || -1),
+};
+
+async function api(path, options = {}) {
+  const response = await fetch(API + path, options);
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+  return data;
+}
+
+function jsonPost(path, value) {
+  return api(path, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(value)});
+}
+
+function icon(name) {
+  const element = document.createElement('i');
+  element.dataset.lucide = name;
+  return element;
+}
+
+function refreshIcons() {
+  if (window.lucide) window.lucide.createIcons();
+}
+
+function saveVisit(target) {
+  if (state.visited[state.visitIndex] === target) return;
+  state.visited = state.visited.slice(0, state.visitIndex + 1);
+  state.visited.push(target);
+  state.visitIndex = state.visited.length - 1;
+  sessionStorage.setItem('aicenter.visited', JSON.stringify(state.visited));
+  sessionStorage.setItem('aicenter.visitIndex', String(state.visitIndex));
+  updateNavigation();
+}
+
+function updateNavigation() {
+  $('back').disabled = state.visitIndex <= 0;
+  $('forward').disabled = state.visitIndex >= state.visited.length - 1;
+}
+
+function navigate(step) {
+  const next = state.visitIndex + step;
+  if (next < 0 || next >= state.visited.length) return;
+  state.visitIndex = next;
+  sessionStorage.setItem('aicenter.visitIndex', String(next));
+  const destination = state.visited[next];
+  if (destination) openThread(destination, false);
+  else openDraft(null, false);
+  updateNavigation();
+}
+
+function rememberScroll() {
+  if (!state.selected) return;
+  state.scrollPositions[state.selected] = $('conversation').scrollTop;
+  localStorage.setItem('aicenter.scrollPositions', JSON.stringify(state.scrollPositions));
+}
+
+function restoreScroll(threadId) {
+  requestAnimationFrame(() => {
+    $('conversation').scrollTop = state.scrollPositions[threadId] ?? $('conversation').scrollHeight;
+  });
+}
+
+function setSidebarVisible(visible) {
+  const shell = document.querySelector('.app-shell');
+  if (matchMedia('(max-width: 860px)').matches) shell.classList.toggle('sidebar-open', visible);
+  else {
+    shell.classList.toggle('sidebar-collapsed', !visible);
+    localStorage.setItem('aicenter.sidebarCollapsed.v2', String(!visible));
+  }
+}
+
+function closeMobileSidebar() {
+  if (matchMedia('(max-width: 860px)').matches) setSidebarVisible(false);
+}
+
+function sidebarVisible() {
+  const shell = document.querySelector('.app-shell');
+  return matchMedia('(max-width: 860px)').matches ? shell.classList.contains('sidebar-open') : !shell.classList.contains('sidebar-collapsed');
+}
+
+function makeChatButton(thread) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'chat-link' + (thread.id === state.selected ? ' active' : '') + (thread.status === 'running' ? ' running' : '');
+  button.title = thread.title || thread.id;
+  button.appendChild(document.createElement('span')).className = 'chat-dot';
+  const title = document.createElement('span');
+  title.className = 'chat-name';
+  title.textContent = thread.title || thread.id;
+  button.appendChild(title);
+  button.addEventListener('click', () => openThread(thread.id));
+  return button;
+}
+
+function renderSidebar() {
+  const projects = $('project-list');
+  const standalone = $('standalone-list');
+  projects.replaceChildren();
+  standalone.replaceChildren();
+  for (const project of state.projects) {
+    const children = state.threads.filter(thread => thread.project_id === project.id);
+    const expanded = state.openProjects[project.id] !== false;
+    const row = document.createElement('div');
+    row.className = 'project-row';
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'project-toggle';
+    toggle.title = expanded ? '收起项目' : '展开项目';
+    toggle.append(icon(expanded ? 'chevron-down' : 'chevron-right'));
+    const name = document.createElement('span');
+    name.textContent = project.title;
+    toggle.append(name);
+    toggle.addEventListener('click', () => {
+      state.openProjects[project.id] = !expanded;
+      localStorage.setItem('aicenter.openProjects', JSON.stringify(state.openProjects));
+      renderSidebar();
+    });
+    const create = document.createElement('button');
+    create.type = 'button';
+    create.className = 'icon-button';
+    create.title = `在 ${project.title} 中新建聊天`;
+    create.setAttribute('aria-label', create.title);
+    create.append(icon('plus'));
+    create.addEventListener('click', () => openDraft(project.id));
+    row.append(toggle, create);
+    projects.append(row);
+    if (expanded) {
+      const list = document.createElement('div');
+      list.className = 'project-chat-list';
+      const shown = state.expandedProjects[project.id] ? children : children.slice(0, 6);
+      if (!children.length) {
+        const empty = document.createElement('div');
+        empty.className = 'empty-project';
+        empty.textContent = '暂无聊天';
+        list.append(empty);
+      }
+      for (const thread of shown) list.append(makeChatButton(thread));
+      if (children.length > 6) {
+        const more = document.createElement('button');
+        more.className = 'show-more';
+        more.textContent = state.expandedProjects[project.id] ? '收起' : '展开显示';
+        more.addEventListener('click', () => {state.expandedProjects[project.id] = !state.expandedProjects[project.id]; renderSidebar();});
+        list.append(more);
+      }
+      projects.append(list);
+    }
+  }
+  const chats = state.threads.filter(thread => !thread.project_id);
+  for (const thread of chats) standalone.append(makeChatButton(thread));
+  if (!chats.length) {
+    const empty = document.createElement('div');
+    empty.className = 'empty-project';
+    empty.textContent = '暂无聊天';
+    standalone.append(empty);
+  }
+  refreshIcons();
+}
+
+function setTitle() {
+  $('chat-title').textContent = state.thread?.title || '新聊天';
+  $('chat-state').hidden = !state.thread || state.thread.status !== 'running';
+  $('chat-state').title = '运行中';
+  document.title = `${$('chat-title').textContent} · AICenter`;
+  $('profile').value = state.thread?.profile || localStorage.getItem('aicenter.profile') || 'code';
+  $('profile').disabled = !!state.thread;
+  $('profile-boundary').textContent = PROFILE_BOUNDARIES[$('profile').value];
+  $('steer').disabled = !state.runtime || !state.activeTurnId;
+  $('send').disabled = !state.runtime;
+}
+
+function openDraft(projectId = null, visit = true) {
+  rememberScroll();
+  state.selected = null;
+  state.thread = null;
+  state.draftProject = projectId;
+  state.activeTurnId = null;
+  state.items.clear();
+  state.commands = [];
+  state.lastSeq = 0;
+  state.cursor = null;
+  localStorage.removeItem('aicenter.thread');
+  $('conversation-content').replaceChildren();
+  const empty = document.createElement('div');
+  empty.className = 'empty-state';
+  empty.textContent = '新聊天';
+  $('conversation-content').append(empty);
+  $('message-input').value = '';
+  setTitle();
+  renderSidebar();
+  closePopover();
+  if (visit) saveVisit(null);
+  closeMobileSidebar();
+  $('message-input').focus();
+}
+
+async function loadSidebar() {
+  try {
+    const [projects, threads] = await Promise.all([api('/projects'), api('/threads')]);
+    state.projects = projects.data || [];
+    state.threads = threads.data || [];
+    if (state.selected) state.thread = state.threads.find(thread => thread.id === state.selected) || state.thread;
+    setTitle();
+    renderSidebar();
+  } catch (error) {
+    showRuntimeNote(error.message);
+  }
+}
+
+function historyItem(entry) {
+  const item = entry.item || entry;
+  const started = entry.startedAtMs || item.startedAtMs || entry.completedAtMs || item.completedAtMs || 0;
+  return {...item, turnId: entry.turnId || item.turnId, _time: started};
+}
+
+function updateCommand(command) {
+  const index = state.commands.findIndex(value => value.id === command.id);
+  if (index < 0) {state.commands.push(command); return;}
+  const previous = state.commands[index];
+  if (previous.updated_at && command.updated_at && previous.updated_at > command.updated_at) return;
+  state.commands[index] = {...previous, ...command};
+}
+
+function ingestEvent(event) {
+  const message = event.payload || {};
+  const params = message.params || {};
+  const method = message.method || event.kind;
+  if (event.kind === 'command/submitted' && message.command) updateCommand(message.command);
+  if (event.kind === 'command/status') updateCommand({id:message.commandId,status:message.status,error:message.error});
+  if (method === 'turn/started') state.activeTurnId = params.turn?.id || null;
+  if (method === 'turn/completed') {
+    if (state.activeTurnId === params.turn?.id) state.activeTurnId = null;
+    if (params.turn?.status === 'failed') {
+      const error = params.turn.error?.message || '模型调用失败';
+      state.items.set('error-' + params.turn.id, {id:'error-' + params.turn.id, type:'turnError', text:error, _time:(params.turn.completedAt || Date.now()/1000)*1000});
+    }
+    loadSidebar();
+  }
+  if (method === 'item/started' || method === 'item/completed') {
+    const item = params.item;
+    if (item?.id) state.items.set(item.id, historyItem({...item, turnId:params.turnId}));
+  }
+  if (method === 'item/agentMessage/delta') {
+    const id = params.itemId;
+    const existing = state.items.get(id);
+    if (!existing || existing.completedAtMs) return;
+    state.items.set(id, {...existing, text:(existing.text || '') + (params.delta || '')});
+  }
+  if (method === 'thread/status/changed') {
+    if (state.thread) state.thread.status = params.status?.type === 'active' ? 'running' : 'idle';
+    setTitle();
+  }
+  if (method === 'serverRequest/resolved') loadRequests();
+  setTitle();
+}
+
+async function openThread(threadId, visit = true) {
+  if (state.selected !== threadId) rememberScroll();
+  state.selected = threadId;
+  localStorage.setItem('aicenter.thread', threadId);
+  state.items.clear();
+  state.commands = [];
+  state.cursor = null;
+  state.activeTurnId = null;
+  $('conversation-content').replaceChildren();
+  const loading = document.createElement('div');
+  loading.className = 'empty-state';
+  loading.textContent = '加载中';
+  $('conversation-content').append(loading);
+  closePopover();
+  if (visit) saveVisit(threadId);
+  closeMobileSidebar();
+  try {
+    const detail = await api(`/threads/${encodeURIComponent(threadId)}?includeEvents=0`);
+    if (state.selected !== threadId) return;
+    state.thread = detail.thread;
+    state.draftProject = detail.thread.project_id;
+    state.commands = detail.commands || [];
+    state.lastSeq = detail.eventHead || 0;
+    state.epoch = detail.streamEpoch || 1;
+    if (detail.thread.codex_thread_id) {
+      try {
+        const history = await api(`/threads/${encodeURIComponent(threadId)}/history?kind=items&limit=100`);
+        if (state.selected !== threadId) return;
+        for (const entry of history.data || []) {
+          const item = historyItem(entry);
+          state.items.set(item.id, item);
+        }
+        state.cursor = history.nextCursor || null;
+      } catch (error) {
+        showRuntimeNote(error.message);
+      }
+    }
+    setTitle();
+    renderSidebar();
+    renderTimeline();
+    restoreScroll(threadId);
+    if (state.ws?.readyState === WebSocket.OPEN) subscribeCurrent();
+    await loadRequests();
+  } catch (error) {
+    $('conversation-content').replaceChildren();
+    const message = document.createElement('div');
+    message.className = 'runtime-note';
+    message.textContent = error.message;
+    $('conversation-content').append(message);
+  }
+}
+
+async function loadOlder() {
+  if (!state.cursor || !state.selected) return;
+  const threadId = state.selected;
+  const cursor = state.cursor;
+  const history = await api(`/threads/${encodeURIComponent(threadId)}/history?kind=items&limit=100&cursor=${encodeURIComponent(cursor)}`);
+  if (state.selected !== threadId) return;
+  for (const entry of history.data || []) {
+    const item = historyItem(entry);
+    state.items.set(item.id, item);
+  }
+  state.cursor = history.nextCursor || null;
+  renderTimeline();
+}
+
+function itemOrder(item) {
+  return item._time || item.startedAtMs || item.completedAtMs || 0;
+}
+
+function timelineItems() {
+  const items = [...state.items.values()];
+  const nativeClientIds = new Set(items.filter(item => item.type === 'userMessage').map(item => item.clientId));
+  for (const command of state.commands) {
+    if (!nativeClientIds.has(command.id)) {
+      items.push({id:`command-${command.id}`,type:'userMessage',content:[{type:'text',text:command.text}],command,_time:command.created_at*1000});
+    }
+  }
+  return items.sort((a,b) => itemOrder(a)-itemOrder(b) || String(a.id).localeCompare(String(b.id)));
+}
+
+function textInput(item) {
+  return (item.content || []).filter(content => content.type === 'text').map(content => content.text).join('\n');
+}
+
+function makeButton(label, onClick, primary = false) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.textContent = label;
+  if (primary) button.className = 'primary';
+  button.addEventListener('click', onClick);
+  return button;
+}
+
+function makeUnknownActions(command) {
+  const actions = document.createElement('div');
+  actions.className = 'unknown-actions';
+  actions.append(makeButton('只读对账', () => disposition(command.id, 'reconcile')));
+  actions.append(makeButton('关联新 Command', () => {
+    const input = document.createElement('input');
+    input.placeholder = '新 Command ID';
+    input.setAttribute('aria-label', '新 Command ID');
+    actions.append(input, makeButton('关联', () => disposition(command.id, 'link', input.value.trim())));
+    input.focus();
+  }));
+  actions.append(makeButton('放弃', () => disposition(command.id, 'abandon')));
+  return actions;
+}
+
+async function disposition(id, action, linkedCommandId) {
+  try {
+    const payload = {action};
+    if (action === 'link') payload.linked_command_id = linkedCommandId;
+    const result = await jsonPost(`/commands/${encodeURIComponent(id)}/disposition`, payload);
+    const index = state.commands.findIndex(command => command.id === id);
+    if (index >= 0) state.commands[index] = result;
+    renderTimeline();
+  } catch (error) {showRuntimeNote(error.message);}
+}
+
+function renderMarkdown(container, text, complete) {
+  if (!complete || !window.marked || !window.DOMPurify) {
+    container.textContent = text;
+    return;
+  }
+  container.innerHTML = DOMPurify.sanitize(marked.parse(text || '', {gfm:true,breaks:true}));
+  for (const link of container.querySelectorAll('a[href]')) {
+    const url = new URL(link.href, location.href);
+    if (!['http:', 'https:'].includes(url.protocol)) link.removeAttribute('href');
+    else {link.target='_blank'; link.rel='noopener noreferrer';}
+  }
+  for (const pre of [...container.querySelectorAll('pre')]) {
+    const code = pre.querySelector('code');
+    if (!code) continue;
+    const text = code.textContent;
+    const language = [...code.classList].find(name => name.startsWith('language-'))?.slice(9) || 'text';
+    const block = document.createElement('div');
+    block.className = 'code-block';
+    const bar = document.createElement('div');
+    bar.className = 'code-bar';
+    const name = document.createElement('span');
+    name.textContent = language;
+    const actions = document.createElement('div');
+    actions.className = 'code-actions';
+    for (const [iconName, title, handler] of [
+      ['copy','复制代码', () => navigator.clipboard.writeText(text)],
+      ['corner-down-left','放入输入区', () => {$('message-input').value=text; $('message-input').focus();}],
+    ]) {
+      const button = document.createElement('button');
+      button.type='button'; button.className='icon-button'; button.title=title; button.setAttribute('aria-label',title);
+      button.append(icon(iconName)); button.addEventListener('click',handler); actions.append(button);
+    }
+    bar.append(name,actions);
+    pre.replaceWith(block);
+    block.append(bar,pre);
+  }
+}
+
+function toolCard(title, iconName, status) {
+  const details = document.createElement('details');
+  details.className='tool-card';
+  details.open = status === 'inProgress';
+  const summary = document.createElement('summary');
+  summary.append(icon(iconName));
+  const label = document.createElement('span'); label.textContent=title; summary.append(label);
+  const badge = document.createElement('span'); badge.className='tool-status'; badge.textContent=status||''; summary.append(badge);
+  const body = document.createElement('div'); body.className='tool-body';
+  details.append(summary,body);
+  return {details,body};
+}
+
+function metaList(entries) {
+  const list = document.createElement('dl'); list.className='tool-meta';
+  for (const [label,value] of entries) {
+    if (value === undefined || value === null || value === '') continue;
+    const dt=document.createElement('dt'); dt.textContent=label;
+    const dd=document.createElement('dd'); dd.textContent=String(value);
+    list.append(dt,dd);
+  }
+  return list;
+}
+
+function outputBlock(text) {
+  const pre=document.createElement('pre'); pre.textContent=text || ''; return pre;
+}
+
+function previewTarget(item) {
+  return item.mcpAppUi?.resourceUri || item.mcpAppResourceUri || item.previewUrl || null;
+}
+
+function renderItem(item) {
+  const row=document.createElement('div');
+  row.className='message-row';
+  row.dataset.itemId=item.id;
+  if (item.type === 'userMessage') {
+    row.classList.add('user');
+    const bubble=document.createElement('div'); bubble.className='user-bubble'; bubble.textContent=textInput(item); row.append(bubble);
+    const command=item.command;
+    if (command && ['queued','dispatching','unknown','abandoned','failed'].includes(command.status)) {
+      const meta=document.createElement('div'); meta.className='message-meta'; meta.textContent=command.status==='unknown'?'提交结果未确认':command.status==='abandoned'?'已放弃（不表示原生执行已停止）':command.status==='failed'?'提交失败':command.status==='queued'?'已排队':'正在提交';
+      row.append(meta);
+      if (command.status==='unknown') row.append(makeUnknownActions(command));
+    }
+  } else if (item.type === 'agentMessage') {
+    row.classList.add('assistant');
+    const body=document.createElement('div'); body.className='assistant-body'; renderMarkdown(body,item.text||'',!!item.completedAtMs); row.append(body);
+  } else if (item.type === 'reasoning') {
+    const details=document.createElement('details'); details.className='reasoning';
+    const summary=document.createElement('summary'); summary.textContent='思考摘要'; details.append(summary);
+    details.append(outputBlock([...(item.summary||[]),...(item.content||[])].join('\n'))); row.append(details);
+  } else if (item.type === 'commandExecution') {
+    const {details,body}=toolCard(item.command||'命令','terminal',item.status);
+    body.append(metaList([['cwd',item.cwd],['退出码',item.exitCode],['耗时',item.durationMs === null ? null : `${item.durationMs} ms`]]));
+    body.append(outputBlock(item.aggregatedOutput || (item.status==='completed'?'无保存输出':'')));
+    if (item.outputDeferred) {const note=document.createElement('p'); note.className='message-meta'; note.textContent='输出已截断，完整内容需从原生历史读取'; body.append(note);}
+    row.append(details);
+  } else if (item.type === 'fileChange') {
+    const {details,body}=toolCard('文件变更','file-diff',item.status);
+    for(const change of item.changes||[]){body.append(metaList([['文件',change.path],['动作',change.kind?.type||'更新']])); body.append(outputBlock(change.diff));}
+    row.append(details);
+  } else if (item.type === 'mcpToolCall') {
+    const {details,body}=toolCard(`${item.server} / ${item.tool}`,'blocks',item.status);
+    body.append(metaList([['服务器',item.server],['环境',item.environmentId],['工具',item.tool]]));
+    body.append(outputBlock(JSON.stringify(item.arguments||{},null,2)));
+    if(item.result)body.append(outputBlock(JSON.stringify(item.result,null,2)));
+    if(item.error)body.append(outputBlock(JSON.stringify(item.error,null,2)));
+    row.append(details);
+    if(previewTarget(item)) {
+      const preview=document.createElement('div'); preview.className='preview-item';
+      const name=document.createElement('strong'); name.textContent='网页预览';
+      const origin=document.createElement('small'); origin.textContent=String(previewTarget(item));
+      const open=makeButton('打开',()=>openPreview(item.id)); open.className='preview-link';
+      preview.append(name,origin,open); row.append(preview);
+    }
+  } else if (item.type === 'turnError') {
+    row.className+=' error-text'; row.textContent=item.text;
+  } else {
+    const details=document.createElement('details'); details.className='reasoning';
+    const summary=document.createElement('summary'); summary.textContent=item.type||'其他 item';
+    details.append(summary,outputBlock(JSON.stringify(item,null,2))); row.append(details);
+  }
+  return row;
+}
+
+async function openPreview(itemId) {
+  if (!state.selected) return;
+  try {
+    const data=await api(`/threads/${encodeURIComponent(state.selected)}/preview?itemId=${encodeURIComponent(itemId)}`);
+    window.open(data.url,'_blank','noopener,noreferrer');
+  } catch(error) {showRuntimeNote(error.message);}
+}
+
+function renderTimeline() {
+  const scroll=$('conversation');
+  const nearBottom=scroll.scrollHeight-scroll.scrollTop-scroll.clientHeight<100;
+  const oldScroll=scroll.scrollTop;
+  const content=$('conversation-content');
+  content.replaceChildren();
+  if (state.cursor) content.append(makeButton('加载更早消息',()=>loadOlder()));
+  const items=timelineItems();
+  if (!items.length) {
+    const empty=document.createElement('div'); empty.className='empty-state'; empty.textContent='新聊天'; content.append(empty);
+  }
+  for(const item of items)content.append(renderItem(item));
+  renderApprovals();
+  applySearch();
+  refreshIcons();
+  requestAnimationFrame(()=>{scroll.scrollTop=nearBottom?scroll.scrollHeight:oldScroll;});
+}
+
+function requestDetails(request) {
+  const params=request.params||{};
+  return [
+    ['主机',params.serverName],['类型',params.kind],['命令',params.command],['目录',params.cwd],
+    ['原因',params.reason],['授权目录',params.grantRoot],
+    ['权限',params.permissions?JSON.stringify(params.permissions):null],
+    ['额外权限',params.additionalPermissions?JSON.stringify(params.additionalPermissions):null],
+    ['网络范围',params.networkApprovalContext?JSON.stringify(params.networkApprovalContext):null],
+    ['请求',params.message],
+  ];
+}
+
+function renderApprovals() {
+  if (!state.selected) return;
+  const content=$('conversation-content');
+  for(const request of state.requests.filter(item=>item.thread_id===state.selected)) {
+    let target=request.params?.itemId?content.querySelector(`[data-item-id="${CSS.escape(request.params.itemId)}"] .tool-card`):null;
+    if(!target){target=document.createElement('div');target.className='tool-card';content.append(target);}
+    const panel=document.createElement('div');panel.className='approval';panel.dataset.requestId=request.id;
+    const heading=document.createElement('p');heading.textContent=`待处理请求 · ${request.method}`;panel.append(heading,metaList(requestDetails(request)));
+    const actions=document.createElement('div');actions.className='actions';
+    if(request.status==='pending') {
+      if(request.method==='item/tool/requestUserInput') {
+        const fields={};
+        for(const question of request.params?.questions||[]) {
+          const label=document.createElement('label');label.textContent=question.question;
+          const input=document.createElement('input');input.type=question.isSecret?'password':'text';input.setAttribute('aria-label',question.question);
+          panel.append(label,input);fields[question.id]=input;
+        }
+        actions.append(makeButton('提交回答',()=>answerRequest(request,fields),true));
+      } else {
+        if(request.canAccept)actions.append(makeButton('接受本次',()=>decideRequest(request,'accept'),true));
+        else {const note=document.createElement('p');note.className='message-meta';note.textContent='当前请求不在网页可授予范围内，请调整服务端配置。';panel.append(note);}
+        actions.append(makeButton('拒绝',()=>decideRequest(request,'decline')));
+      }
+    } else {
+      const status=document.createElement('p');
+      const decision = {accept:'接受',decline:'拒绝',answer:'回答'}[request.decisionAction] || '决定';
+      status.textContent = request.status === 'submitted' ? `${decision}已提交，等待原生确认` :
+        request.status === 'resolved' ? `${decision}已由原生确认` :
+        request.status === 'expired' ? '请求已过期' : '决定未能送达';
+      panel.append(status);
+    }
+    panel.append(actions);target.append(panel);
+  }
+}
+
+async function decideRequest(request,action,content) {
+  try {
+    await jsonPost(`/requests/${encodeURIComponent(request.id)}/response`,{action,content});
+    await loadRequests();
+    renderTimeline();
+  } catch(error) {showRuntimeNote(error.message);}
+}
+
+function answerRequest(request,fields) {
+  const content={};
+  for(const [id,input] of Object.entries(fields))content[id]=[input.value];
+  decideRequest(request,'answer',content);
+}
+
+async function loadRequests() {
+  try {
+    const data=await api('/requests');
+    state.requests=data.data||[];
+    const pending=state.requests.filter(request=>request.status==='pending');
+    $('request-count').textContent=String(pending.length);
+    $('request-count').hidden=!pending.length;
+    if(state.selected)renderTimeline();
+  } catch(error) {showRuntimeNote(error.message);}
+}
+
+function showRuntimeNote(message) {
+  $('runtime-note').textContent=message;
+  $('runtime-note').hidden=!message;
+}
+
+async function checkRuntime() {
+  try {
+    const response=await fetch('/healthz');
+    const health=await response.json();
+    state.runtime=!!health.runtime;
+    showRuntimeNote(state.runtime?'':health.runtimeError||'运行时未连接');
+  } catch(error) {state.runtime=false;showRuntimeNote('无法连接 Gateway');}
+  setTitle();
+}
+
+function subscribeCurrent() {
+  if(state.selected&&state.ws?.readyState===WebSocket.OPEN)state.ws.send(JSON.stringify({type:'subscribe',threadId:state.selected,after:state.lastSeq,streamEpoch:state.epoch}));
+}
+
+function connectEvents() {
+  const ws=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}${API}/events/ws`);
+  state.ws=ws;
+  ws.onopen=()=>{subscribeCurrent();checkRuntime();};
+  ws.onmessage=event=>{
+    const message=JSON.parse(event.data);
+    if(message.kind==='registry/changed') {loadSidebar();return;}
+    if(message.kind==='request'||message.kind==='request/changed') {loadRequests();return;}
+    if(message.kind==='snapshotRequired') {if(message.threadId===state.selected)openThread(state.selected,false);return;}
+    if(message.threadId!==state.selected||message.streamEpoch!==state.epoch||message.eventSeq<=state.lastSeq)return;
+    state.lastSeq=message.eventSeq;
+    ingestEvent(message);
+    renderTimeline();
+  };
+  ws.onclose=()=>{if(state.ws===ws){setTimeout(connectEvents,1500);checkRuntime();}};
+}
+
+function closePopover() {$('header-popover').hidden=true;$('header-popover').replaceChildren();}
+
+function showNotifications() {
+  const popover=$('header-popover');
+  if(!popover.hidden){closePopover();return;}
+  popover.replaceChildren();
+  const heading=document.createElement('h2');heading.textContent='待处理请求';popover.append(heading);
+  const pending=state.requests.filter(request=>request.status==='pending');
+  if(!pending.length){const empty=document.createElement('p');empty.textContent='暂无待处理请求';popover.append(empty);}
+  for(const request of pending){const button=makeButton(request.method,()=>{closePopover();if(request.thread_id)openThread(request.thread_id);});popover.append(button);}
+  popover.hidden=false;
+}
+
+function showMore() {
+  const popover=$('header-popover');
+  if(!popover.hidden){closePopover();return;}
+  popover.replaceChildren();
+  const heading=document.createElement('h2');heading.textContent='聊天信息';popover.append(heading);
+  const list=metaList([
+    ['Thread ID',state.thread?.id],['目录',state.thread?.workspace || (state.draftProject?state.projects.find(project=>project.id===state.draftProject)?.workspace:'首次发送后分配')],
+    ['目录归属',state.thread?.project_id||state.draftProject?'项目共用':'独立聊天'],
+    ['Profile',state.thread?.profile||$('profile').value],['原生 Thread',state.thread?.codex_thread_id],['Command 队列',state.commands.at(-1)?.status],
+  ]);
+  popover.append(list);popover.hidden=false;
+}
+
+function applySearch() {
+  const query=state.search.trim().toLowerCase();
+  let matches=0;
+  let first=null;
+  for(const row of $('conversation-content').querySelectorAll('.message-row')) {
+    const hit=!!query&&row.textContent.toLowerCase().includes(query);
+    row.classList.toggle('search-hit',hit);
+    if(hit){matches++;first ||= row;}
+  }
+  $('search-count').textContent=query?`${matches} 条结果`:'';
+  if(query&&first)first.scrollIntoView({block:'center'});
+}
+
+async function submitCommand(mode='start') {
+  if(!state.runtime)return;
+  const text=$('message-input').value.trim();
+  if(!text)return;
+  if(mode==='steer'&&!state.activeTurnId)return;
+  const payload={id:crypto.randomUUID(),text,profile:$('profile').value,source:'web',mode};
+  if(state.selected)payload.thread_id=state.selected;
+  else if(state.draftProject)payload.project_id=state.draftProject;
+  if(mode==='steer')payload.expected_turn_id=state.activeTurnId;
+  $('message-input').value='';
+  state.commands.push({id:payload.id,text,status:'queued',created_at:Date.now()/1000});
+  renderTimeline();
+  try {
+    const command=await jsonPost('/commands',payload);
+    updateCommand(command);
+    if(!state.selected&&command.thread_id){state.selected=command.thread_id;localStorage.setItem('aicenter.thread',state.selected);saveVisit(state.selected);}
+    await loadSidebar();
+    subscribeCurrent();
+    renderTimeline();
+  } catch(error) {
+    showRuntimeNote(error.message);
+    const command=state.commands.find(value=>value.id===payload.id);
+    if(command)command.status='failed';
+    renderTimeline();
+  }
+}
+
+async function createProject(event) {
+  event.preventDefault();
+  const title=$('project-name').value.trim();
+  if(!title)return;
+  try {
+    const project=await jsonPost('/projects',{title});
+    $('project-dialog').close();
+    $('project-name').value='';
+    await loadSidebar();
+    openDraft(project.id);
+  } catch(error) {showRuntimeNote(error.message);}
+}
+
+function bindUI() {
+  $('home').addEventListener('click',()=>{setSidebarVisible(true);if(state.threads[0])openThread(state.threads[0].id);});
+  $('toggle-sidebar').addEventListener('click',()=>setSidebarVisible(!sidebarVisible()));
+  $('new-chat').addEventListener('click',()=>openDraft(null));
+  $('new-project').addEventListener('click',()=>{$('project-dialog').showModal();$('project-name').focus();});
+  $('cancel-project').addEventListener('click',()=>$('project-dialog').close());
+  $('project-form').addEventListener('submit',createProject);
+  $('back').addEventListener('click',()=>navigate(-1));
+  $('forward').addEventListener('click',()=>navigate(1));
+  $('notifications-button').addEventListener('click',showNotifications);
+  $('more-button').addEventListener('click',showMore);
+  $('search-button').addEventListener('click',()=>{$('search-bar').hidden=false;$('search-input').focus();});
+  $('close-search').addEventListener('click',()=>{$('search-bar').hidden=true;$('search-input').value='';state.search='';applySearch();});
+  $('search-input').addEventListener('input',event=>{state.search=event.target.value;applySearch();});
+  $('profile').addEventListener('change',()=>{localStorage.setItem('aicenter.profile',$('profile').value);setTitle();});
+  $('composer').addEventListener('submit',event=>{event.preventDefault();submitCommand();});
+  $('steer').addEventListener('click',()=>submitCommand('steer'));
+  $('message-input').addEventListener('keydown',event=>{if(event.key==='Enter'&&!event.shiftKey&&!event.isComposing){event.preventDefault();$('composer').requestSubmit();}});
+  $('conversation').addEventListener('scroll',rememberScroll);
+}
+
+async function init() {
+  bindUI();
+  if(localStorage.getItem('aicenter.sidebarCollapsed.v2')==='true')setSidebarVisible(false);
+  await checkRuntime();
+  await loadSidebar();
+  connectEvents();
+  if(state.selected&&state.threads.some(thread=>thread.id===state.selected))await openThread(state.selected,false);
+  else openDraft(null,false);
+  if(!state.visited.length)saveVisit(state.selected);
+  updateNavigation();
+  await loadRequests();
+  refreshIcons();
+  setInterval(checkRuntime,15000);
+}
+
+init();

@@ -127,6 +127,7 @@ class Registry:
                 CREATE TABLE IF NOT EXISTS projects (
                     id TEXT PRIMARY KEY,
                     title TEXT NOT NULL,
+                    workspace TEXT,
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL
                 );
@@ -135,6 +136,13 @@ class Registry:
             columns = {row[1] for row in self.db.execute("PRAGMA table_info(threads)").fetchall()}
             if "project_id" not in columns:
                 self.db.execute("ALTER TABLE threads ADD COLUMN project_id TEXT")
+            project_columns = {row[1] for row in self.db.execute("PRAGMA table_info(projects)").fetchall()}
+            if "workspace" not in project_columns:
+                self.db.execute("ALTER TABLE projects ADD COLUMN workspace TEXT")
+            for row in self.db.execute("SELECT id FROM projects WHERE workspace IS NULL").fetchall():
+                workspace = self._project_workspace(row["id"])
+                workspace.mkdir(parents=True, exist_ok=True)
+                self.db.execute("UPDATE projects SET workspace=? WHERE id=?", (str(workspace), row["id"]))
             self.db.execute(
                 """UPDATE threads SET title = substr(replace(
                     (SELECT text FROM commands WHERE commands.thread_id = threads.id
@@ -146,6 +154,9 @@ class Registry:
     @staticmethod
     def _row(row: sqlite3.Row | None) -> dict[str, Any] | None:
         return dict(row) if row else None
+
+    def _project_workspace(self, project_id: str) -> Path:
+        return Path(self.path).resolve().parent / "workspaces" / "projects" / project_id
 
     def _execute(self, sql: str, args: tuple[Any, ...] = ()) -> sqlite3.Cursor:
         with self._lock:
@@ -173,6 +184,10 @@ class Registry:
         with self._lock:
             return self._row(self.db.execute("SELECT * FROM threads WHERE id=?", (thread_id,)).fetchone())
 
+    def get_thread_by_native_id(self, native_thread_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            return self._row(self.db.execute("SELECT * FROM threads WHERE codex_thread_id=?", (native_thread_id,)).fetchone())
+
     def list_threads(self, after: int | None = None) -> dict[str, Any]:
         with self._lock:
             rows = self.db.execute("SELECT * FROM threads ORDER BY updated_at DESC").fetchall()
@@ -181,8 +196,10 @@ class Registry:
 
     def create_project(self, title: str, project_id: str | None = None) -> dict[str, Any]:
         project_id = project_id or str(uuid.uuid4())
+        workspace = self._project_workspace(project_id)
+        workspace.mkdir(parents=True, exist_ok=False)
         timestamp = now()
-        self._execute("INSERT INTO projects(id,title,created_at,updated_at) VALUES(?,?,?,?)", (project_id, title.strip() or "New project", timestamp, timestamp))
+        self._execute("INSERT INTO projects(id,title,workspace,created_at,updated_at) VALUES(?,?,?,?,?)", (project_id, title.strip() or "New project", str(workspace), timestamp, timestamp))
         return self.get_project(project_id)  # type: ignore[return-value]
 
     def get_project(self, project_id: str) -> dict[str, Any] | None:
@@ -264,8 +281,16 @@ class Registry:
         return {"threadId": thread_id, "streamEpoch": epoch, "eventSeq": seq, "kind": kind, "payload": payload}
 
     def events(self, thread_id: str, after: int = 0, epoch: int = 1) -> list[dict[str, Any]]:
-        rows = self.db.execute("SELECT * FROM events WHERE thread_id=? AND stream_epoch=? AND event_seq>? ORDER BY event_seq", (thread_id, epoch, after)).fetchall()
+        with self._lock:
+            rows = self.db.execute("SELECT * FROM events WHERE thread_id=? AND stream_epoch=? AND event_seq>? ORDER BY event_seq", (thread_id, epoch, after)).fetchall()
         return [{"threadId": row["thread_id"], "streamEpoch": row["stream_epoch"], "eventSeq": row["event_seq"], "kind": row["kind"], "payload": json.loads(row["payload"])} for row in rows]
+
+    def event_head(self, thread_id: str, epoch: int = 1) -> int:
+        with self._lock:
+            return self.db.execute(
+                "SELECT COALESCE(MAX(event_seq),0) FROM events WHERE thread_id=? AND stream_epoch=?",
+                (thread_id, epoch),
+            ).fetchone()[0]
 
     def create_pending(self, thread_id: str | None, runtime_id: str, native_id: str, method: str, params: Any) -> dict[str, Any]:
         pending_id = str(uuid.uuid4())
@@ -281,8 +306,42 @@ class Registry:
         return value
 
     def pending_list(self) -> list[dict[str, Any]]:
-        rows = self.db.execute("SELECT * FROM pending_requests WHERE status='pending' ORDER BY created_at").fetchall()
+        with self._lock:
+            rows = self.db.execute("SELECT * FROM pending_requests WHERE status IN ('pending','submitted') ORDER BY created_at").fetchall()
         return [self.pending(row["id"]) for row in rows]  # type: ignore[misc]
+
+    def request_list(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self.db.execute("SELECT id FROM pending_requests ORDER BY created_at").fetchall()
+        return [self.pending(row["id"]) for row in rows]  # type: ignore[misc]
+
+    def claim_pending(self, pending_id: str, decision: Any, runtime_id: str) -> dict[str, Any] | None:
+        with self._lock, self.db:
+            cursor = self.db.execute(
+                "UPDATE pending_requests SET status='submitted',decision=? WHERE id=? AND status='pending' AND runtime_id=?",
+                (json.dumps(decision), pending_id, runtime_id),
+            )
+            if cursor.rowcount != 1:
+                return None
+        return self.pending(pending_id)
+
+    def finish_pending(self, pending_id: str, status: str) -> dict[str, Any] | None:
+        if status not in {"resolved", "delivery_failed", "expired"}:
+            raise ValueError("invalid request resolution")
+        self._execute("UPDATE pending_requests SET status=?,resolved_at=? WHERE id=?", (status, now(), pending_id))
+        return self.pending(pending_id)
+
+    def resolve_pending_native(self, runtime_id: str, native_id: str) -> None:
+        self._execute(
+            "UPDATE pending_requests SET status='resolved',resolved_at=? WHERE runtime_id=? AND native_id=? AND status='submitted'",
+            (now(), runtime_id, native_id),
+        )
+
+    def expire_old_pending(self, runtime_id: str) -> None:
+        self._execute(
+            "UPDATE pending_requests SET status='expired',resolved_at=? WHERE runtime_id<>? AND status IN ('pending','submitted')",
+            (now(), runtime_id),
+        )
 
     def resolve_pending(self, pending_id: str, decision: Any, status: str = "resolved") -> dict[str, Any] | None:
         self._execute("UPDATE pending_requests SET status=?,decision=?,resolved_at=? WHERE id=? AND status='pending'", (status, json.dumps(decision), now(), pending_id))

@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import mimetypes
 import os
 import socket
 import threading
@@ -13,10 +14,16 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs
+from urllib.parse import quote
+from urllib.parse import urlsplit
 
 from . import __version__
 from .profiles import get_profile
 from .remote import RemoteManager
+from .preview import item_target
+from .requests import can_accept
+from .requests import response_for
 from .storage import Registry
 from .supervisor import ConflictError, Supervisor
 
@@ -24,34 +31,77 @@ from .supervisor import ConflictError, Supervisor
 class EventHub:
     def __init__(self):
         self._lock = threading.Lock()
-        self._clients: set[socket.socket] = set()
+        self._clients: dict[socket.socket, dict[str, Any]] = {}
 
     def add(self, sock: socket.socket) -> None:
         with self._lock:
-            self._clients.add(sock)
+            self._clients[sock] = {"thread_id": None, "seen": 0, "buffering": False, "buffer": [], "send_lock": threading.Lock()}
 
     def remove(self, sock: socket.socket) -> None:
         with self._lock:
-            self._clients.discard(sock)
+            self._clients.pop(sock, None)
 
-    def broadcast(self, event: dict[str, Any]) -> None:
-        data = json.dumps(event, ensure_ascii=True).encode()
-        frame = self._frame(data)
+    def subscribe(self, sock: socket.socket, thread_id: str, after: int, registry: Registry) -> None:
         with self._lock:
-            clients = tuple(self._clients)
-        dead = []
-        for sock in clients:
+            client = self._clients.get(sock)
+            if client is None:
+                return
+            client["thread_id"] = thread_id
+            client["seen"] = after
+            client["buffering"] = True
+            client["buffer"] = []
+        head = registry.event_head(thread_id)
+        if after > head:
+            self._send(sock, {"kind": "snapshotRequired", "threadId": thread_id, "streamEpoch": 1})
+        else:
+            for event in registry.events(thread_id, after):
+                self._send(sock, event)
+        while True:
+            with self._lock:
+                client = self._clients.get(sock)
+                if client is None:
+                    return
+                buffered = sorted(client["buffer"], key=lambda event: event.get("eventSeq", 0))
+                client["buffer"] = []
+                if not buffered:
+                    client["buffering"] = False
+                    break
+            for event in buffered:
+                self._send(sock, event)
+
+    def _send(self, sock: socket.socket, event: dict[str, Any]) -> None:
+        with self._lock:
+            client = self._clients.get(sock)
+        if client is None:
+            return
+        thread_id = event.get("threadId")
+        seq = event.get("eventSeq")
+        with client["send_lock"]:
+            if thread_id and (client["thread_id"] != thread_id or (seq is not None and seq <= client["seen"])):
+                return
+            frame = self._frame(json.dumps(event, ensure_ascii=True).encode())
             try:
                 previous_timeout = sock.gettimeout()
                 sock.settimeout(0.25)
                 sock.sendall(frame)
                 sock.settimeout(previous_timeout)
+                if thread_id and seq is not None:
+                    client["seen"] = seq
             except OSError:
-                dead.append(sock)
-        if dead:
-            with self._lock:
-                for sock in dead:
-                    self._clients.discard(sock)
+                self.remove(sock)
+
+    def broadcast(self, event: dict[str, Any]) -> None:
+        with self._lock:
+            clients = tuple(self._clients.items())
+            for _, client in clients:
+                if event.get("threadId") and event["threadId"] == client["thread_id"] and client["buffering"]:
+                    client["buffer"].append(event)
+        for sock, client in clients:
+            if event.get("threadId") and client["thread_id"] != event["threadId"]:
+                continue
+            if event.get("threadId") and client["buffering"]:
+                continue
+            self._send(sock, event)
 
     @staticmethod
     def _frame(data: bytes) -> bytes:
@@ -63,6 +113,23 @@ class EventHub:
         return bytes([0x81, 127]) + length.to_bytes(8, "big") + data
 
 
+def request_view(item: dict[str, Any], thread: dict[str, Any] | None) -> dict[str, Any]:
+    decision = json.loads(item["decision"]) if item.get("decision") else {}
+    action = decision.get("decision") or decision.get("action") or ("answer" if "answers" in decision else None)
+    return {**{key: value for key, value in item.items() if key != "decision"},
+            "decisionAction": action,
+            "canAccept": item["status"] == "pending" and can_accept(item, thread)}
+
+
+def same_origin(origin: str | None, host: str, scheme: str) -> bool:
+    if origin is None:
+        return True
+    parsed = urlsplit(origin)
+    return (parsed.scheme == scheme and parsed.netloc.lower() == host.lower()
+            and not parsed.username and not parsed.password and not parsed.path
+            and not parsed.query and not parsed.fragment)
+
+
 class Gateway:
     def __init__(self, root: Path, registry: Registry, supervisor: Supervisor, remote: RemoteManager, static_dir: Path):
         self.root = root
@@ -72,6 +139,24 @@ class Gateway:
         self.static_dir = static_dir
         self.events = EventHub()
         self.supervisor.broadcast = self.events.broadcast
+
+    def preview_target(self, thread: dict[str, Any], item_id: str) -> tuple[str, str] | None:
+        if not self.supervisor.runtime or not thread.get("codex_thread_id"):
+            return None
+        cursor = None
+        for _ in range(5):
+            params = {"threadId": thread["codex_thread_id"], "limit": 200, "sortDirection": "desc"}
+            if cursor:
+                params["cursor"] = cursor
+            page = self.supervisor.runtime.request("thread/items/list", params)
+            for entry in page.get("data", []):
+                item = entry.get("item", {})
+                if item.get("id") == item_id:
+                    return item_target(item, thread["workspace"])
+            cursor = page.get("nextCursor")
+            if not cursor:
+                break
+        return None
 
     def serve(self, host: str = "127.0.0.1", port: int = 8787) -> ThreadingHTTPServer:
         gateway = self
@@ -94,11 +179,17 @@ class Gateway:
                 length = int(self.headers.get("Content-Length", "0"))
                 return json.loads(self.rfile.read(length) or b"{}")
 
+            def _same_origin(self) -> bool:
+                scheme = self.headers.get("X-Forwarded-Proto", "http").split(",", 1)[0].strip()
+                return same_origin(self.headers.get("Origin"), self.headers.get("Host", ""), scheme)
+
             def do_GET(self) -> None:
-                if self.headers.get("Upgrade", "").lower() == "websocket" and self.path == "/api/v1/events/ws":
+                path = urlsplit(self.path).path
+                query = parse_qs(urlsplit(self.path).query)
+                if self.headers.get("Upgrade", "").lower() == "websocket" and path == "/api/v1/events/ws":
                     self._websocket()
                     return
-                if self.path == "/healthz":
+                if path == "/healthz":
                     from .protocol import PROTOCOL
                     self._json(200, {
                         "ok": True,
@@ -109,38 +200,124 @@ class Gateway:
                         "protocol": PROTOCOL,
                     })
                     return
-                if self.path == "/api/v1/threads" or self.path.startswith("/threads"):
+                if path == "/api/v1/threads" or path == "/threads":
                     self._json(200, gateway.registry.list_threads())
                     return
-                if self.path == "/api/v1/projects":
+                if path == "/api/v1/projects":
                     self._json(200, {"data": gateway.registry.list_projects()})
                     return
-                if self.path.startswith("/api/v1/threads/"):
-                    thread_id = self.path.split("/")[4]
+                if path.startswith("/api/v1/threads/"):
+                    parts = path.split("/")
+                    thread_id = parts[4]
                     thread = gateway.registry.get_thread(thread_id)
                     if not thread:
                         self._json(404, {"error": "thread not found"})
                         return
-                    result = {"thread": thread, "events": gateway.registry.events(thread_id), "commands": gateway.registry.history_for_thread(thread_id), "project": gateway.registry.get_project(thread.get("project_id")) if thread.get("project_id") else None}
+                    if len(parts) >= 6 and parts[5] == "preview":
+                        item_id = query.get("itemId", [""])[0]
+                        if not item_id:
+                            self._json(400, {"error": "itemId is required"})
+                            return
+                        try:
+                            target = gateway.preview_target(thread, item_id)
+                        except Exception as exc:
+                            self._json(502, {"error": str(exc)})
+                            return
+                        if target is None:
+                            self._json(404, {"error": "preview target unavailable"})
+                            return
+                        kind, value = target
+                        if len(parts) == 7 and parts[6] == "content" and kind == "file":
+                            if Path(value).stat().st_size > 10 * 1024 * 1024:
+                                self._json(413, {"error": "preview is too large"})
+                                return
+                            content = Path(value).read_bytes()
+                            self.send_response(200)
+                            self.send_header("Content-Type", mimetypes.guess_type(value)[0] or "application/octet-stream")
+                            self.send_header("Content-Security-Policy", "sandbox allow-scripts; default-src 'self' data:; connect-src 'none'; form-action 'none'")
+                            self.send_header("X-Content-Type-Options", "nosniff")
+                            self.send_header("Content-Length", str(len(content)))
+                            self.end_headers()
+                            self.wfile.write(content)
+                        elif len(parts) == 6:
+                            url = value if kind == "url" else f"/api/v1/threads/{thread_id}/preview/content?itemId={quote(item_id)}"
+                            self._json(200, {"url": url, "kind": kind})
+                        else:
+                            self._json(404, {"error": "not found"})
+                        return
+                    if len(parts) == 6 and parts[5] == "events":
+                        try:
+                            after = max(0, int(query.get("after", ["0"])[0]))
+                            epoch = int(query.get("epoch", ["1"])[0])
+                        except ValueError:
+                            self._json(400, {"error": "invalid event cursor"})
+                            return
+                        head = gateway.registry.event_head(thread_id)
+                        self._json(200, {"data": gateway.registry.events(thread_id, after, epoch), "streamEpoch": 1, "head": head, "requiresSnapshot": epoch != 1 or after > head})
+                        return
+                    if len(parts) == 6 and parts[5] == "history":
+                        if not gateway.supervisor.runtime or not thread.get("codex_thread_id"):
+                            self._json(503, {"error": "native history unavailable"})
+                            return
+                        kind = query.get("kind", ["items"])[0]
+                        if kind not in {"items", "turns"}:
+                            self._json(400, {"error": "kind must be items or turns"})
+                            return
+                        try:
+                            limit = min(200, max(1, int(query.get("limit", ["100"])[0])))
+                        except ValueError:
+                            self._json(400, {"error": "invalid history limit"})
+                            return
+                        params = {"threadId": thread["codex_thread_id"], "limit": limit, "sortDirection": "desc"}
+                        if query.get("cursor"):
+                            params["cursor"] = query["cursor"][0]
+                        if kind == "turns":
+                            params["itemsView"] = "summary"
+                        try:
+                            self._json(200, gateway.supervisor.runtime.request(f"thread/{kind}/list", params))
+                        except Exception as exc:
+                            self._json(502, {"error": str(exc)})
+                        return
+                    include_events = query.get("includeEvents", ["1"])[0] != "0"
+                    result = {"thread": thread, "events": gateway.registry.events(thread_id) if include_events else [],
+                              "eventHead": gateway.registry.event_head(thread_id), "streamEpoch": 1,
+                              "commands": gateway.registry.history_for_thread(thread_id),
+                              "project": gateway.registry.get_project(thread.get("project_id")) if thread.get("project_id") else None}
                     if gateway.supervisor.runtime and thread.get("codex_thread_id"):
                         try:
-                            result["native"] = gateway.supervisor.runtime.request("thread/read", {"threadId": thread["codex_thread_id"], "includeTurns": True})
+                            result["native"] = gateway.supervisor.runtime.request("thread/read", {"threadId": thread["codex_thread_id"], "includeTurns": False})
                         except Exception as exc:
                             result["nativeError"] = str(exc)
                     self._json(200, result)
                     return
-                if self.path == "/api/v1/requests":
-                    self._json(200, {"data": gateway.registry.pending_list()})
+                if path == "/api/v1/requests":
+                    requests = gateway.registry.request_list()
+                    data = [request_view(item, gateway.registry.get_thread(item["thread_id"])) for item in requests]
+                    self._json(200, {"data": data})
                     return
-                if self.path.startswith("/api/v1/operations/"):
-                    operation_id = self.path.rsplit("/", 1)[-1]
+                if path.startswith("/api/v1/operations/"):
+                    operation_id = path.rsplit("/", 1)[-1]
                     operation = gateway.registry.operation(operation_id)
                     self._json(200 if operation else 404, operation or {"error": "not found"})
                     return
-                if self.path == "/api/v1/events":
+                if path == "/api/v1/events":
                     self._json(200, {"data": []})
                     return
-                if self.path == "/" or self.path == "/index.html":
+                if path.startswith("/static/"):
+                    asset = path[len("/static/"):]
+                    allowed = {"app.css", "app.js", "vendor/marked.min.js", "vendor/purify.min.js", "vendor/lucide.min.js"}
+                    if asset not in allowed:
+                        self._json(404, {"error": "not found"})
+                        return
+                    content = (gateway.static_dir / asset).read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", mimetypes.guess_type(asset)[0] or "application/octet-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Content-Length", str(len(content)))
+                    self.end_headers()
+                    self.wfile.write(content)
+                    return
+                if path == "/" or path == "/index.html":
                     content = (gateway.static_dir / "index.html").read_bytes()
                     self.send_response(200)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -151,6 +328,9 @@ class Gateway:
                 self._json(404, {"error": "not found"})
 
             def do_POST(self) -> None:
+                if not self._same_origin():
+                    self._json(403, {"error": "cross-origin request denied"})
+                    return
                 try:
                     body = self._body()
                     if self.path in ("/api/v1/commands", "/commands"):
@@ -161,7 +341,9 @@ class Gateway:
                         title = str(body.get("title", "")).strip()
                         if not title:
                             raise ValueError("title is required")
-                        self._json(201, gateway.registry.create_project(title))
+                        project = gateway.registry.create_project(title)
+                        gateway.events.broadcast({"kind": "registry/changed"})
+                        self._json(201, project)
                         return
                     if self.path.startswith("/api/v1/commands/") and self.path.endswith("/disposition"):
                         command_id = self.path.split("/")[4]
@@ -175,16 +357,28 @@ class Gateway:
                         thread_id = self.path.split("/")[4]
                         self._json(200, gateway.supervisor.cancel_parent(thread_id))
                         return
-                    if self.path.startswith("/api/v1/requests/") and self.path.endswith("/resolve"):
+                    if self.path.startswith("/api/v1/requests/") and self.path.endswith(("/resolve", "/response")):
                         pending_id = self.path.split("/")[4]
                         pending = gateway.registry.pending(pending_id)
                         if not pending:
                             raise ValueError("request not found")
-                        decision = body.get("decision")
-                        gateway.registry.resolve_pending(pending_id, decision)
-                        if gateway.supervisor.runtime:
-                            gateway.supervisor.runtime.resolve_server_request(pending["native_id"], decision)
-                        self._json(200, gateway.registry.pending(pending_id))
+                        runtime = gateway.supervisor.runtime
+                        if not runtime or not runtime.healthy() or runtime.runtime_id != pending["runtime_id"]:
+                            gateway.registry.finish_pending(pending_id, "expired")
+                            self._json(409, {"error": "the original runtime request is no longer available"})
+                            return
+                        result = response_for(pending, gateway.registry.get_thread(pending["thread_id"]) if pending["thread_id"] else None, body.get("action", ""), body.get("content"))
+                        claimed = gateway.registry.claim_pending(pending_id, result, runtime.runtime_id)
+                        if not claimed:
+                            self._json(409, {"error": "request was already answered"})
+                            return
+                        gateway.events.broadcast({"kind": "request/changed", "request": claimed})
+                        try:
+                            runtime.resolve_server_request(pending["native_id"], result)
+                        except Exception:
+                            gateway.registry.finish_pending(pending_id, "delivery_failed")
+                            raise
+                        self._json(200, claimed)
                         return
                     if self.path == "/api/v1/remote/operations":
                         self._json(202, gateway.remote.create(body["host"], body["operation"], body.get("parameters", {}), body.get("threadId")))
@@ -220,20 +414,25 @@ class Gateway:
                     self._json(409, {"error": str(exc)})
                 except (ValueError, KeyError) as exc:
                     self._json(400, {"error": str(exc)})
+                except PermissionError as exc:
+                    self._json(403, {"error": str(exc)})
                 except Exception as exc:
                     self._json(500, {"error": str(exc)})
 
             def do_OPTIONS(self) -> None:
+                if not self._same_origin():
+                    self._json(403, {"error": "cross-origin request denied"})
+                    return
                 self.send_response(204)
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.send_header("Access-Control-Allow-Headers", "Content-Type")
-                self.send_header("Access-Control-Allow-Methods", "GET,POST,OPTIONS")
                 self.end_headers()
 
             def do_CONNECT(self) -> None:
                 self._json(405, {"error": "unsupported"})
 
             def _websocket(self) -> None:
+                if not self._same_origin():
+                    self._json(403, {"error": "cross-origin request denied"})
+                    return
                 key = self.headers.get("Sec-WebSocket-Key")
                 if not key:
                     return
@@ -245,24 +444,53 @@ class Gateway:
                 self.end_headers()
                 sock = self.connection
                 gateway.events.add(sock)
+                def read_exact(size: int) -> bytes:
+                    data = b""
+                    while len(data) < size:
+                        chunk = sock.recv(size - len(data))
+                        if not chunk:
+                            raise ConnectionError("websocket closed")
+                        data += chunk
+                    return data
                 try:
                     while True:
-                        header = sock.recv(2)
-                        if not header:
-                            break
+                        try:
+                            header = read_exact(2)
+                        except socket.timeout:
+                            continue
                         length = header[1] & 0x7f
                         if length == 126:
-                            length = int.from_bytes(sock.recv(2), "big")
+                            length = int.from_bytes(read_exact(2), "big")
                         elif length == 127:
-                            length = int.from_bytes(sock.recv(8), "big")
+                            length = int.from_bytes(read_exact(8), "big")
+                        if length > 65536:
+                            break
                         if header[1] & 0x80:
-                            mask = sock.recv(4)
-                            payload = sock.recv(length)
+                            mask = read_exact(4)
+                            payload = read_exact(length)
                             payload = bytes(byte ^ mask[i % 4] for i, byte in enumerate(payload))
                         else:
-                            payload = sock.recv(length)
-                        if header[0] & 0x0f == 8:
+                            payload = read_exact(length)
+                        opcode = header[0] & 0x0f
+                        if opcode == 8:
                             break
+                        if opcode != 1:
+                            continue
+                        try:
+                            action = json.loads(payload)
+                        except (UnicodeDecodeError, json.JSONDecodeError):
+                            continue
+                        if action.get("type") == "subscribe":
+                            thread_id = action.get("threadId")
+                            if isinstance(thread_id, str) and gateway.registry.get_thread(thread_id):
+                                gateway.events.subscribe(sock, thread_id, max(0, int(action.get("after", 0))), gateway.registry)
+                        elif action.get("type") == "unsubscribe":
+                            with gateway.events._lock:
+                                client = gateway.events._clients.get(sock)
+                                if client:
+                                    client["thread_id"] = None
+                except (ConnectionError, OSError, ValueError):
+                    pass
                 finally:
                     gateway.events.remove(sock)
 

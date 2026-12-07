@@ -5,6 +5,7 @@ import json
 import threading
 import socket
 import os
+import http.client
 from pathlib import Path
 
 from aicenter.profiles import get_profile
@@ -13,7 +14,10 @@ from aicenter.supervisor import ConflictError, Supervisor
 from aicenter.remote import RemoteManager
 from aicenter.remote_mcp import dispatch
 from aicenter.desktop import DesktopMode
-from aicenter.gateway import EventHub
+from aicenter.gateway import EventHub, Gateway, request_view
+from aicenter.requests import can_accept
+from aicenter.requests import response_for
+from aicenter.preview import item_target
 from aicenter.__main__ import _load_environment_file
 
 
@@ -125,11 +129,43 @@ class RegistryTests(unittest.TestCase):
             self.assertEqual(migrated.get_thread(thread["id"])["title"], "First question with context")
             migrated.db.close()
 
+    def test_project_chats_share_workspace_and_standalone_chats_do_not(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            registry = Registry(root / "registry.db")
+            project = registry.create_project("Example")
+            self.assertTrue(Path(project["workspace"]).is_dir())
+            supervisor = Supervisor(registry, root, "missing-codex")
+            first = supervisor.submit({"text": "First", "project_id": project["id"]})
+            second = supervisor.submit({"text": "Second", "project_id": project["id"]})
+            standalone = supervisor.submit({"text": "Standalone"})
+            self.assertEqual(registry.get_thread(first["thread_id"])["workspace"], project["workspace"])
+            self.assertEqual(registry.get_thread(second["thread_id"])["workspace"], project["workspace"])
+            self.assertEqual(
+                registry.get_thread(standalone["thread_id"])["workspace"],
+                str(root / "workspaces" / "chats" / standalone["thread_id"]),
+            )
+            with self.assertRaisesRegex(ValueError, "cannot be changed"):
+                supervisor.submit({"text": "Move", "thread_id": standalone["thread_id"], "project_id": project["id"]})
+
+    def test_legacy_project_chat_keeps_existing_cwd(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            registry = Registry(root / "registry.db")
+            project = registry.create_project("Old project")
+            old_workspace = root / "workspaces" / "legacy-chat"
+            thread = registry.create_thread(str(old_workspace), "code", project_id=project["id"])
+            registry.db.close()
+            migrated = Registry(root / "registry.db")
+            self.assertEqual(migrated.get_thread(thread["id"])["workspace"], str(old_workspace))
+            self.assertEqual(migrated.get_project(project["id"])["workspace"], project["workspace"])
+            migrated.db.close()
+
     def test_completed_turn_is_not_reset_to_running_by_start_response(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             registry = Registry(root / "registry.db")
-            thread = registry.create_thread(str(root / "workspace"), "code")
+            thread = registry.create_thread(str(root / "workspaces" / "chats" / "test"), "code")
             registry.update_thread(thread["id"], codex_thread_id="native-thread")
             command = registry.create_command({"text": "test", "thread_id": thread["id"]})
             supervisor = Supervisor(registry, root, "unused")
@@ -137,7 +173,7 @@ class RegistryTests(unittest.TestCase):
             class ImmediateRuntime:
                 def request(self, method, params):
                     if method == "thread/resume":
-                        return {"cwd": thread["workspace"]}
+                        return {"cwd": thread["workspace"], "activePermissionProfile": {"id": "aicenter_workspace"}}
                     if method == "turn/start":
                         supervisor._on_event({"method": "turn/completed", "params": {"threadId": "native-thread"}})
                         return {"turn": {"id": "native-turn"}}
@@ -147,6 +183,22 @@ class RegistryTests(unittest.TestCase):
             result = supervisor.dispatch(command["id"])
             self.assertEqual(result["status"], "submitted")
             self.assertEqual(registry.get_thread(thread["id"])["status"], "idle")
+
+    def test_permission_profile_denies_other_workspaces_and_model_key(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cwd = root / "workspaces" / "projects" / "one"
+            cwd.mkdir(parents=True)
+            profile = get_profile("code")
+            params = profile.thread_params(str(cwd), root)
+            self.assertEqual(params["permissions"], "aicenter_workspace")
+            config = params["config"]
+            filesystem = config["permissions"]["aicenter_workspace"]["filesystem"]
+            self.assertEqual(filesystem[str(root.resolve() / "workspaces")], "deny")
+            self.assertEqual(filesystem[str(cwd.resolve())], "write")
+            self.assertEqual(config["shell_environment_policy"]["inherit"], "core")
+            self.assertIn("DEEPSEEK_API_KEY", config["shell_environment_policy"]["exclude"])
+            self.assertEqual(get_profile("survey").permission_config(str(cwd), root)["permissions"]["aicenter_workspace"]["filesystem"][str(cwd.resolve())], "read")
 
     def test_event_hub_drops_slow_client_without_blocking(self):
         class SlowSocket:
@@ -164,6 +216,126 @@ class RegistryTests(unittest.TestCase):
         hub.add(slow)  # type: ignore[arg-type]
         hub.broadcast({"kind": "test"})
         self.assertNotIn(slow, hub._clients)
+
+    def test_event_hub_replays_only_subscribed_thread(self):
+        class RecordingSocket:
+            def __init__(self):
+                self.frames = []
+            def gettimeout(self):
+                return None
+            def settimeout(self, _value):
+                pass
+            def sendall(self, frame):
+                self.frames.append(frame)
+
+        with tempfile.TemporaryDirectory() as temp:
+            registry = Registry(Path(temp) / "registry.db")
+            first = registry.create_thread("/tmp/one", "code")
+            second = registry.create_thread("/tmp/two", "code")
+            registry.append_event(first["id"], "first", {})
+            missed = registry.append_event(first["id"], "second", {})
+            hub = EventHub()
+            sock = RecordingSocket()
+            hub.add(sock)  # type: ignore[arg-type]
+            hub.subscribe(sock, first["id"], 1, registry)  # type: ignore[arg-type]
+            self.assertEqual(len(sock.frames), 1)
+            hub.broadcast(missed)
+            self.assertEqual(len(sock.frames), 1)
+            hub.broadcast(registry.append_event(second["id"], "other", {}))
+            self.assertEqual(len(sock.frames), 1)
+            hub.broadcast(registry.append_event(first["id"], "third", {}))
+            self.assertEqual(len(sock.frames), 2)
+
+    def test_native_request_is_one_time_and_workspace_bounded(self):
+        with tempfile.TemporaryDirectory() as temp:
+            registry = Registry(Path(temp) / "registry.db")
+            thread = registry.create_thread(str(Path(temp) / "chat"), "code")
+            request = registry.create_pending(thread["id"], "runtime-one", "7", "item/commandExecution/requestApproval", {"kind": "humanCommand", "cwd": thread["workspace"], "command": "pwd"})
+            self.assertTrue(can_accept(request, thread))
+            self.assertEqual(response_for(request, thread, "accept"), {"decision": "accept"})
+            self.assertEqual(registry.claim_pending(request["id"], {"decision": "accept"}, "runtime-one")["status"], "submitted")
+            self.assertIsNone(registry.claim_pending(request["id"], {"decision": "decline"}, "runtime-one"))
+            ordinary = {**request, "params": {**request["params"], "kind": "command"}}
+            self.assertFalse(can_accept(ordinary, thread))
+            outside = {**request, "params": {"cwd": str(Path(temp).parent), "command": "pwd"}}
+            with self.assertRaises(PermissionError):
+                response_for(outside, thread, "accept")
+            registry.expire_old_pending("runtime-two")
+            self.assertEqual(registry.pending(request["id"])["status"], "expired")
+            self.assertEqual(registry.request_list()[0]["status"], "expired")
+
+    def test_request_projection_omits_secret_answers(self):
+        with tempfile.TemporaryDirectory() as temp:
+            registry = Registry(Path(temp) / "registry.db")
+            thread = registry.create_thread(str(Path(temp) / "chat"), "code")
+            request = registry.create_pending(thread["id"], "runtime-one", "8", "item/tool/requestUserInput", {"questions": [{"id": "token", "question": "Token", "isSecret": True}]})
+            submitted = registry.claim_pending(request["id"], {"answers": {"token": {"answers": ["secret-value"]}}}, "runtime-one")
+            projection = request_view(submitted, thread)
+            self.assertEqual(projection["decisionAction"], "answer")
+            self.assertNotIn("decision", projection)
+            self.assertNotIn("secret-value", json.dumps(projection))
+
+    def test_gateway_rejects_cross_origin_commands_and_websockets(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            registry = Registry(root / "registry.db")
+            supervisor = Supervisor(registry, root, "unused")
+            gateway = Gateway(root, registry, supervisor, RemoteManager(registry, {}), root)
+            server = gateway.serve("127.0.0.1", 0)
+            worker = threading.Thread(target=server.serve_forever)
+            worker.start()
+            try:
+                connection = http.client.HTTPConnection("127.0.0.1", server.server_port)
+                connection.request("OPTIONS", "/api/v1/projects", headers={"Origin": "http://other.test"})
+                self.assertEqual(connection.getresponse().status, 403)
+                connection.request("POST", "/api/v1/projects", body='{"title":"Injected"}', headers={"Origin": "http://other.test", "Content-Type": "application/json"})
+                self.assertEqual(connection.getresponse().status, 403)
+                self.assertEqual(registry.list_projects(), [])
+                connection.request("GET", "/api/v1/events/ws", headers={"Origin": "http://other.test", "Upgrade": "websocket", "Sec-WebSocket-Key": "dGVzdA=="})
+                self.assertEqual(connection.getresponse().status, 403)
+                connection.request("POST", "/api/v1/projects", body='{"title":"Allowed"}', headers={"Origin": f"http://127.0.0.1:{server.server_port}", "Content-Type": "application/json"})
+                self.assertEqual(connection.getresponse().status, 201)
+                self.assertEqual(len(registry.list_projects()), 1)
+                connection.close()
+            finally:
+                server.shutdown()
+                server.server_close()
+                worker.join()
+                registry.db.close()
+
+    def test_preview_requires_native_target_within_workspace(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            page = workspace / "index.html"
+            page.write_text("<p>preview</p>")
+            self.assertEqual(item_target({"mcpAppResourceUri": page.as_uri()}, str(workspace)), ("file", str(page.resolve())))
+            self.assertIsNone(item_target({"mcpAppResourceUri": (root / "private.html").as_uri()}, str(workspace)))
+            self.assertIsNone(item_target({"mcpAppResourceUri": "javascript:alert(1)"}, str(workspace)))
+            self.assertEqual(item_target({"mcpAppResourceUri": "https://example.test/preview"}, str(workspace)), ("url", "https://example.test/preview"))
+
+    def test_unknown_reconcile_requires_native_message_id(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            registry = Registry(root / "registry.db")
+            thread = registry.create_thread(str(root / "chat"), "code")
+            registry.update_thread(thread["id"], codex_thread_id="native")
+            command = registry.create_command({"id": "cmd-reconcile", "text": "test", "thread_id": thread["id"], "status": "unknown"})
+            supervisor = Supervisor(registry, root, "unused")
+
+            class StubRuntime:
+                def __init__(self, data):
+                    self.data = data
+                def request(self, _method, _params):
+                    return {"data": self.data}
+
+            supervisor.runtime = StubRuntime([])
+            self.assertEqual(supervisor.reconcile(command["id"])["status"], "unknown")
+            supervisor.runtime = StubRuntime([{"turnId": "turn-one", "item": {"type": "userMessage", "clientId": command["id"]}}])
+            result = supervisor.reconcile(command["id"])
+            self.assertEqual(result["status"], "submitted")
+            self.assertEqual(result["native_turn_id"], "turn-one")
 
     def test_runtime_reader_survives_callback_exception(self):
         from aicenter.app_server import Runtime

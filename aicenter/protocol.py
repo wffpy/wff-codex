@@ -15,6 +15,6 @@ PROTOCOL = {
     ],
     "serverRequests": [
         "item/commandExecution/requestApproval", "item/fileChange/requestApproval",
-        "item/tool/requestUserInput", "mcp_server/elicitation/request",
+        "item/tool/requestUserInput", "mcpServer/elicitation/request",
     ],
 }

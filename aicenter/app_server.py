@@ -20,6 +20,14 @@ class AppServerError(RuntimeError):
     pass
 
 
+class AppServerTimeout(AppServerError):
+    pass
+
+
+class AppServerRpcError(AppServerError):
+    pass
+
+
 class Runtime:
     def __init__(self, codex_bin: str, codex_home: Path, registry: Any, on_event: Callable[[dict[str, Any]], None], on_request: Callable[["Runtime", dict[str, Any]], None], runtime_id: str = "default"):
         self.codex_bin = codex_bin
@@ -34,6 +42,8 @@ class Runtime:
         self._pending: dict[str, queue.Queue[dict[str, Any]]] = {}
         self._lock = threading.RLock()
         self._reader: threading.Thread | None = None
+        self._callback_queue: queue.Queue[tuple[Callable[..., None], tuple[Any, ...]] | None] = queue.Queue()
+        self._callback_worker: threading.Thread | None = None
         self._started = False
         self._reader_error: str | None = None
 
@@ -66,6 +76,9 @@ class Runtime:
                 raise AppServerError(f"could not connect to app-server: {last_error}")
             self._started = True
             self._reader_error = None
+            self._callback_queue = queue.Queue()
+            self._callback_worker = threading.Thread(target=self._callback_loop, name=f"aicenter-runtime-events-{self.runtime_id}", daemon=True)
+            self._callback_worker.start()
             self._reader = threading.Thread(target=self._read_loop, name=f"aicenter-runtime-{self.runtime_id}", daemon=True)
             self._reader.start()
             try:
@@ -92,6 +105,8 @@ class Runtime:
                     self.process.kill()
             self.process = None
             self._reader = None
+            self._callback_queue.put(None)
+            self._callback_worker = None
 
     def healthy(self) -> bool:
         return self._started and self.ws is not None and self._reader is not None and self._reader.is_alive() and self._reader_error is None
@@ -155,18 +170,21 @@ class Runtime:
             )
 
     def _spawn_callback(self, callback: Callable[..., None], *args: Any) -> None:
-        """Keep user-facing projections off the RPC reader thread.
+        if self._callback_worker is None or not self._callback_worker.is_alive():
+            self._callback_worker = threading.Thread(target=self._callback_loop, name=f"aicenter-runtime-events-{self.runtime_id}", daemon=True)
+            self._callback_worker.start()
+        self._callback_queue.put((callback, args))
 
-        A slow browser socket or SQLite projection must never prevent the
-        reader from delivering the response that a pending RPC is waiting for.
-        """
-        def run() -> None:
+    def _callback_loop(self) -> None:
+        while True:
+            pending = self._callback_queue.get()
+            if pending is None:
+                return
+            callback, args = pending
             try:
                 callback(*args)
             except Exception:
                 traceback.print_exc()
-
-        threading.Thread(target=run, name=f"aicenter-runtime-callback-{self.runtime_id}", daemon=True).start()
 
     def request(self, method: str, params: dict[str, Any] | None = None, timeout: float = 120) -> dict[str, Any]:
         with self._lock:
@@ -180,11 +198,11 @@ class Runtime:
         try:
             response = waiter.get(timeout=timeout)
         except queue.Empty as exc:
-            raise AppServerError(f"timed out waiting for {method}") from exc
+            raise AppServerTimeout(f"timed out waiting for {method}") from exc
         finally:
             self._pending.pop(request_id, None)
         if "error" in response:
-            raise AppServerError(json.dumps(response["error"]))
+            raise AppServerRpcError(json.dumps(response["error"]))
         return response.get("result", {})
 
     def notify(self, method: str, params: dict[str, Any] | None = None) -> None:

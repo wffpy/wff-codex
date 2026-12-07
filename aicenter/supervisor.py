@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .app_server import AppServerError, Runtime
+from .app_server import AppServerTimeout
+from .app_server import AppServerRpcError
 from .profiles import get_profile
 
 
@@ -33,10 +35,14 @@ class Supervisor:
 
     def start(self) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
-        self.runtime = Runtime(self.codex_bin, self.root / "codex" / "default", self.registry, self._on_event, self._on_request)
+        runtime_id = str(uuid.uuid4())
+        self.registry.expire_old_pending(runtime_id)
+        self.runtime = Runtime(self.codex_bin, self.root / "codex" / "default", self.registry, self._on_event, self._on_request, runtime_id=runtime_id)
         try:
             self.runtime.start()
             self.runtime_error = None
+            for command in self.registry.queue():
+                self._dispatch_async(command["id"])
         except Exception as exc:
             # The Gateway remains usable for registry/queue inspection when Codex
             # is not installed. Commands fail before any native RPC is sent and
@@ -56,32 +62,41 @@ class Supervisor:
         if command_id:
             existing = self.registry.find_command(command_id)
             if existing:
-                fingerprint = self._fingerprint(payload)
-                if existing["text"] != payload.get("text") or (payload.get("thread_id") is not None and existing["thread_id"] != payload.get("thread_id")) or existing["profile"] != payload.get("profile", "code") or existing["mode"] != payload.get("mode", "start"):
+                frozen = ("text", "mode", "expected_turn_id", "related_command_id", "related_voice_id")
+                project = self.registry.get_thread(existing["thread_id"])
+                if any(existing[key] != payload.get(key, "start" if key == "mode" else None) for key in frozen) or (payload.get("thread_id") is not None and existing["thread_id"] != payload["thread_id"]) or (payload.get("profile") is not None and existing["profile"] != payload["profile"]) or (payload.get("project_id") is not None and project["project_id"] != payload["project_id"]):
                     raise ConflictError("command id already exists with different frozen content")
                 return existing
         text = str(payload.get("text", "")).strip()
         if not text:
             raise ValueError("text is required")
-        profile = get_profile(payload.get("profile"))
         thread_id = payload.get("thread_id")
-        if thread_id and not self.registry.get_thread(thread_id):
+        existing_thread = self.registry.get_thread(thread_id) if thread_id else None
+        if thread_id and not existing_thread:
             raise ValueError("thread not found")
+        profile = get_profile(payload.get("profile") or (existing_thread["profile"] if existing_thread else None))
+        if existing_thread and profile.name != existing_thread["profile"]:
+            raise ValueError("chat profile cannot be changed after creation")
         if not thread_id:
             thread_id = str(uuid.uuid4())
             project_id = payload.get("project_id")
-            if project_id and not self.registry.get_project(project_id):
+            project = self.registry.get_project(project_id) if project_id else None
+            if project_id and project is None:
                 raise ValueError("project not found")
+            workspace = project["workspace"] if project else str(self.root / "workspaces" / "chats" / thread_id)
+            Path(workspace).mkdir(parents=True, exist_ok=True)
             title = text[:48].replace("\n", " ").strip() or "New chat"
-            self.registry.create_thread(str(self.root / "workspaces" / thread_id), profile.name, thread_id=thread_id, title=title, project_id=project_id)
+            self.registry.create_thread(workspace, profile.name, thread_id=thread_id, title=title, project_id=project_id)
+            self.broadcast({"kind": "registry/changed"})
         else:
-            existing_thread = self.registry.get_thread(thread_id)
             project_id = payload.get("project_id")
             if project_id and not self.registry.get_project(project_id):
                 raise ValueError("project not found")
+            if project_id and project_id != existing_thread["project_id"]:
+                raise ValueError("chat project cannot be changed after creation")
             if existing_thread and existing_thread["title"] == "New chat":
                 self.registry.update_thread(thread_id, title=text[:48].replace("\n", " ").strip() or "New chat")
-        command = self.registry.create_command({**payload, "profile": profile.name, "thread_id": thread_id})
+        command = self.registry.create_command({**payload, "actor": "single-user", "profile": profile.name, "thread_id": thread_id})
         self._dispatch_async(command["id"])
         return self.registry.get_command(command["id"])  # type: ignore[return-value]
 
@@ -92,39 +107,45 @@ class Supervisor:
         command = self.registry.get_command(command_id)
         if not command or command["status"] not in {"queued", "reconcile"}:
             return command
-        sent_to_native = False
         try:
             profile = get_profile(command["profile"])
-            thread = self._ensure_thread(command, profile)
-            lock = self._thread_locks.setdefault(thread["id"], threading.Lock())
-            with lock, self._slots:
-                self.registry.update_command(command_id, status="dispatching", thread_id=thread["id"], attempts=command["attempts"] + 1)
-                if not self.runtime:
-                    raise AppServerError("app-server runtime is unavailable")
-                native_thread_id = thread.get("codex_thread_id")
-                if not native_thread_id:
-                    raise AppServerError("thread mapping is unavailable")
-                self.registry.update_thread(thread["id"], status="running")
-                if command["mode"] == "steer":
-                    params = {"threadId": native_thread_id, "expectedTurnId": command["expected_turn_id"], "input": [{"type": "text", "text": command["text"]}], "clientUserMessageId": command["id"]}
-                    sent_to_native = True
-                    response = self.runtime.request("turn/steer", params)
-                    native_turn_id = response.get("turnId")
-                else:
-                    params = profile.turn_params(native_thread_id, command["text"], thread["workspace"])
-                    params["clientUserMessageId"] = command["id"]
-                    sent_to_native = True
-                    response = self.runtime.request("turn/start", params)
-                    native_turn_id = response.get("turn", {}).get("id") or response.get("turnId")
-                self.registry.update_command(command_id, status="submitted", native_turn_id=native_turn_id)
-                self._emit(thread["id"], "command/submitted", {"command": self.registry.get_command(command_id), "native": response})
+            lock = self._thread_locks.setdefault(command["thread_id"], threading.Lock())
+            with lock:
+                thread = self._ensure_thread(command, profile)
+                if command["mode"] != "steer":
+                    while self.registry.get_thread(thread["id"])["status"] == "running":
+                        time.sleep(0.25)
+                with self._slots:
+                    self._submit_native_turn(command, thread, profile, command_id)
         except Exception as exc:
-            # If an RPC may have reached Codex, the only safe business outcome is unknown.
-            status = "unknown" if sent_to_native else "failed"
+            attempted = self.registry.get_command(command_id)["status"] == "dispatching"
+            status = "unknown" if (attempted and not isinstance(exc, AppServerRpcError)) or isinstance(exc, AppServerTimeout) else "failed"
             self.registry.update_command(command_id, status=status, error=str(exc))
+            if status == "failed" and command.get("thread_id"):
+                self.registry.update_thread(command["thread_id"], status="idle")
             if command and command.get("thread_id"):
                 self._emit(command["thread_id"], "command/status", {"commandId": command_id, "status": status, "error": str(exc)})
         return self.registry.get_command(command_id)
+
+    def _submit_native_turn(self, command: dict[str, Any], thread: dict[str, Any], profile: Any, command_id: str) -> None:
+        if not self.runtime:
+            raise AppServerError("app-server runtime is unavailable")
+        native_thread_id = thread.get("codex_thread_id")
+        if not native_thread_id:
+            raise AppServerError("thread mapping is unavailable")
+        self.registry.update_command(command_id, status="dispatching", thread_id=thread["id"], attempts=command["attempts"] + 1)
+        self.registry.update_thread(thread["id"], status="running")
+        if command["mode"] == "steer":
+            params = {"threadId": native_thread_id, "expectedTurnId": command["expected_turn_id"], "input": [{"type": "text", "text": command["text"]}], "clientUserMessageId": command["id"]}
+            response = self.runtime.request("turn/steer", params)
+            native_turn_id = response.get("turnId")
+        else:
+            params = profile.turn_params(native_thread_id, command["text"], thread["workspace"])
+            params["clientUserMessageId"] = command["id"]
+            response = self.runtime.request("turn/start", params)
+            native_turn_id = response.get("turn", {}).get("id") or response.get("turnId")
+        self.registry.update_command(command_id, status="submitted", native_turn_id=native_turn_id)
+        self._emit(thread["id"], "command/submitted", {"command": self.registry.get_command(command_id), "native": response})
 
     def _ensure_thread(self, command: dict[str, Any], profile: Any) -> dict[str, Any]:
         if command.get("thread_id"):
@@ -135,10 +156,10 @@ class Supervisor:
                 else:
                     self._resume_native_thread(thread, profile)
                 return self.registry.get_thread(thread["id"])  # type: ignore[return-value]
-        thread_id = command.get("thread_id") or self.registry.create_thread(str(self.root / "workspaces" / command["id"]), profile.name)["id"]
+        thread_id = command.get("thread_id") or self.registry.create_thread(str(self.root / "workspaces" / "chats" / command["id"]), profile.name)["id"]
         thread = self.registry.get_thread(thread_id)
         if not thread:
-            thread = self.registry.create_thread(str(self.root / "workspaces" / thread_id), profile.name, thread_id=thread_id)
+            thread = self.registry.create_thread(str(self.root / "workspaces" / "chats" / thread_id), profile.name, thread_id=thread_id)
         Path(thread["workspace"]).mkdir(parents=True, exist_ok=True)
         # Persist the business mapping before the native RPC.  If App Server is
         # unavailable or the RPC result is unknown, the command still points to
@@ -150,13 +171,16 @@ class Supervisor:
     def _start_native_thread(self, thread: dict[str, Any], profile: Any) -> None:
         if not self.runtime:
             raise AppServerError("app-server runtime is unavailable")
-        response = self.runtime.request("thread/start", profile.thread_params(thread["workspace"]))
+        Path(thread["workspace"], ".aicenter-tmp").mkdir(parents=True, exist_ok=True)
+        response = self.runtime.request("thread/start", profile.thread_params(thread["workspace"], self.root))
         native_thread_id = response.get("thread", {}).get("id")
         if not native_thread_id:
             raise AppServerError("thread/start did not return a thread id")
         effective = {key: response.get(key) for key in ("cwd", "approvalPolicy", "approvalsReviewer", "sandbox", "activePermissionProfile")}
         if response.get("cwd") and Path(response["cwd"]).resolve() != Path(thread["workspace"]).resolve():
             raise AppServerError("app-server returned a different cwd")
+        if (response.get("activePermissionProfile") or {}).get("id") != "aicenter_workspace":
+            raise AppServerError("app-server did not apply the managed permission profile")
         self.registry.update_thread(thread["id"], codex_thread_id=native_thread_id, status="idle")
         self.registry.audit("thread", thread["id"], "native_started", {"nativeThreadId": native_thread_id, "effective": effective})
 
@@ -167,14 +191,18 @@ class Supervisor:
             "threadId": thread["codex_thread_id"],
             "cwd": thread["workspace"],
             "excludeTurns": True,
-            "sandbox": profile.sandbox,
+            "permissions": "aicenter_workspace",
+            "config": profile.permission_config(thread["workspace"], self.root),
             "approvalPolicy": profile.approval_policy,
             "approvalsReviewer": profile.approvals_reviewer,
         })
         returned_cwd = response.get("cwd")
         if returned_cwd and Path(returned_cwd).resolve() != Path(thread["workspace"]).resolve():
             raise AppServerError("thread/resume returned a different cwd")
-        self.registry.update_thread(thread["id"], status="idle")
+        if (response.get("activePermissionProfile") or {}).get("id") != "aicenter_workspace":
+            raise AppServerError("thread/resume did not apply the managed permission profile")
+        native_status = response.get("thread", {}).get("status", {}).get("type")
+        self.registry.update_thread(thread["id"], status="running" if native_status == "active" else "idle")
         self.registry.audit("thread", thread["id"], "native_resumed", {"nativeThreadId": thread["codex_thread_id"]})
 
     def reconcile(self, command_id: str) -> dict[str, Any] | None:
@@ -185,9 +213,15 @@ class Supervisor:
         if not thread or not thread.get("codex_thread_id") or not self.runtime:
             return self.registry.update_command(command_id, status="unknown", error="reconciliation evidence unavailable")
         try:
-            response = self.runtime.request("thread/read", {"threadId": thread["codex_thread_id"], "includeTurns": True})
-            self.registry.audit("command", command_id, "reconciled", response)
-            return self.registry.update_command(command_id, status="submitted", error=None)
+            response = self.runtime.request("thread/items/list", {"threadId": thread["codex_thread_id"], "limit": 200, "sortDirection": "desc"})
+            matched = next(
+                (entry for entry in response.get("data", []) if entry.get("item", {}).get("type") == "userMessage" and entry["item"].get("clientId") == command_id),
+                None,
+            )
+            self.registry.audit("command", command_id, "reconciled", {"matched": bool(matched), "nextCursor": response.get("nextCursor")})
+            if matched:
+                return self.registry.update_command(command_id, status="submitted", native_turn_id=matched.get("turnId"), error=None)
+            return self.registry.update_command(command_id, error="native submission could not be confirmed")
         except Exception as exc:
             return self.registry.update_command(command_id, error=str(exc))
 
@@ -217,7 +251,8 @@ class Supervisor:
             raise ValueError("parent thread not found")
         profile = get_profile(payload.get("profile") or parent["profile"])
         child_id = str(__import__("uuid").uuid4())
-        child = self.registry.create_thread(str(self.root / "workspaces" / child_id), profile.name, runtime_group=parent["runtime_group"], parent_thread_id=parent_thread_id, thread_id=child_id)
+        child_workspace = parent["workspace"] if parent["project_id"] else str(self.root / "workspaces" / "chats" / child_id)
+        child = self.registry.create_thread(child_workspace, profile.name, runtime_group=parent["runtime_group"], parent_thread_id=parent_thread_id, thread_id=child_id, project_id=parent["project_id"])
         self.registry.link_child(parent_thread_id, child_id)
         if self.runtime and parent.get("codex_thread_id"):
             try:
@@ -260,13 +295,11 @@ class Supervisor:
     def _on_event(self, message: dict[str, Any]) -> None:
         params = message.get("params") or {}
         native_thread_id = params.get("threadId") or params.get("thread", {}).get("id")
-        thread_id = None
-        if native_thread_id:
-            for candidate in self.registry.list_threads()["data"]:
-                if candidate.get("codex_thread_id") == native_thread_id:
-                    thread_id = candidate["id"]
-                    break
+        matched_thread = self.registry.get_thread_by_native_id(native_thread_id) if native_thread_id else None
+        thread_id = matched_thread["id"] if matched_thread else None
         method = message.get("method", "")
+        if method == "serverRequest/resolved" and self.runtime:
+            self.registry.resolve_pending_native(self.runtime.runtime_id, str(params.get("requestId")))
         if thread_id and method in {"turn/started", "turn/started"}:
             self.registry.update_thread(thread_id, status="running")
         elif thread_id and method in {"turn/completed", "turn/failed", "turn/aborted", "turn/interrupted"}:
@@ -274,11 +307,17 @@ class Supervisor:
         event = {"kind": "native", "payload": message}
         if thread_id:
             event = self.registry.append_event(thread_id, message.get("method", "native"), message)
-        self.broadcast(event)
+            self.broadcast(event)
+            if method in {"turn/started", "turn/completed", "thread/name/updated", "thread/status/changed"}:
+                self.broadcast({"kind": "registry/changed"})
+        elif method.startswith("account/"):
+            self.broadcast(event)
 
     def _on_request(self, runtime: Runtime, message: dict[str, Any]) -> None:
         params = message.get("params") or {}
-        thread_id = params.get("threadId")
+        native_thread_id = params.get("threadId")
+        thread = self.registry.get_thread_by_native_id(native_thread_id) if native_thread_id else None
+        thread_id = thread["id"] if thread else None
         pending = self.registry.create_pending(thread_id, runtime.runtime_id, str(message["id"]), message.get("method", ""), params)
         self.broadcast({"kind": "request", "payload": pending})
 

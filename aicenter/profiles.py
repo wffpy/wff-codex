@@ -5,6 +5,7 @@ override the fields that define the isolation boundary.
 """
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 
@@ -18,10 +19,36 @@ class Profile:
     model: str | None = None
     remote_mcp: bool = False
 
-    def thread_params(self, cwd: str) -> dict[str, Any]:
+    def permission_config(self, cwd: str, root: Path) -> dict[str, Any]:
+        root = root.resolve()
+        workspace = Path(cwd).resolve()
+        if not workspace.is_relative_to((root / "workspaces").resolve()):
+            raise ValueError("workspace must be below the managed workspaces root")
+        filesystem = {
+            ":minimal": "read",
+            str(root / "workspaces"): "deny",
+            str(workspace): "read" if self.name == "survey" else "write",
+            str(root / "codex" / "default" / "tmp"): "read",
+        }
+        return {
+            "permissions": {
+                "aicenter_workspace": {
+                    "filesystem": filesystem,
+                    "network": {"enabled": False},
+                }
+            },
+            "shell_environment_policy": {
+                "inherit": "core",
+                "set": {"TMPDIR": str(workspace / ".aicenter-tmp")},
+                "exclude": ["DEEPSEEK_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY"],
+            },
+        }
+
+    def thread_params(self, cwd: str, root: Path) -> dict[str, Any]:
         params: dict[str, Any] = {
             "cwd": cwd,
-            "sandbox": self.sandbox,
+            "permissions": "aicenter_workspace",
+            "config": self.permission_config(cwd, root),
             "approvalPolicy": self.approval_policy,
             "approvalsReviewer": self.approvals_reviewer,
             "ephemeral": False,
@@ -31,21 +58,11 @@ class Profile:
         return params
 
     def turn_params(self, thread_id: str, text: str, cwd: str) -> dict[str, Any]:
-        if self.sandbox == "read-only":
-            sandbox_policy: dict[str, Any] = {"type": "readOnly", "networkAccess": False}
-        else:
-            sandbox_policy = {
-                "type": "workspaceWrite",
-                "writableRoots": [cwd],
-                "networkAccess": False,
-                "excludeTmpdirEnvVar": True,
-                "excludeSlashTmp": True,
-            }
         params: dict[str, Any] = {
             "threadId": thread_id,
             "input": [{"type": "text", "text": text}],
             "cwd": cwd,
-            "sandboxPolicy": sandbox_policy,
+            "permissions": "aicenter_workspace",
             "approvalPolicy": self.approval_policy,
             "approvalsReviewer": self.approvals_reviewer,
         }
