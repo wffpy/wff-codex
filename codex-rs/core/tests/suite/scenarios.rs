@@ -196,6 +196,9 @@ mod code_mode_settled_helpers;
 #[path = "scenarios_command_sessions_tests.rs"]
 mod command_sessions;
 
+#[path = "scenarios_config_tools_tests.rs"]
+mod config_tools;
+
 #[path = "scenarios_strict_3p_cache.rs"]
 mod strict_3p_cache;
 
@@ -4145,6 +4148,75 @@ async fn app_tool_exposure_request_history() -> Result<()> {
 }
 
 #[cfg(not(target_os = "windows"))]
+#[test_case::test_case(false, "list_agent_models_without_tiers"; "default")]
+#[test_case::test_case(true, "list_agent_models_returns_spawn_choices"; "selectable tiers")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_agent_models_returns_spawn_choices(expose_tiers: bool, snapshot: &str) -> Result<()> {
+    use core_test_support::responses;
+
+    let server = wiremock::MockServer::start().await;
+    let mut catalog = super::spawn_agent_description::spawn_model_catalog();
+    responses::mount_models_once_with_etag(&server, catalog.clone(), "v1").await;
+    let test = test_codex()
+        .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
+        .with_model("visible-model")
+        .with_config(move |config| {
+            config.multi_agent_v2.expose_spawn_agent_service_tier = expose_tiers;
+            config
+                .features
+                .enable(Feature::Collab)
+                .expect("enable agents");
+            config
+                .features
+                .enable(Feature::MultiAgentV2)
+                .expect("enable V2");
+            config
+                .features
+                .enable(Feature::ModelCatalogLookup)
+                .expect("enable lookup");
+            config
+                .features
+                .disable(Feature::UltrafastMode)
+                .expect("disable ultrafast");
+            config.include_environment_context = false;
+        })
+        .build_with_auto_env(&server)
+        .await?;
+
+    // The second lookup runs in the same turn, after priority is replaced by a disabled tier.
+    catalog.models[0].service_tiers[0].id = "ultrafast".to_string();
+    responses::mount_models_once_with_etag(&server, catalog, "v2").await;
+    let lookup = |id| {
+        responses::sse_response(sse(vec![
+            ev_response_created(id),
+            responses::ev_function_call(id, "list_agent_models", "{}"),
+            ev_completed(id),
+        ]))
+    };
+    let mock = responses::mount_response_sequence(
+        &server,
+        vec![
+            lookup("before"),
+            lookup("after").insert_header("X-Models-Etag", "v2"),
+            responses::sse_response(sse(vec![ev_completed("done")])),
+        ],
+    )
+    .await;
+    test.submit_turn("Which models and reasoning efforts can the worker use?")
+        .await?;
+
+    insta::assert_snapshot!(
+        snapshot,
+        context_snapshot::format_request_history_snapshot(
+            "The agent looks up spawn choices before and after a mid-turn refresh replaces priority with a disabled tier.",
+            &mock.requests(),
+            &ContextSnapshotOptions::default().rewrite_known_segments(),
+        )
+    );
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn model_catalog_refresh_preserves_tools_and_history() -> Result<()> {
     let requests = super::spawn_agent_description::model_catalog_refresh_requests(
@@ -4235,6 +4307,132 @@ async fn compact_filesystem_context(per_environment: bool, snapshot_name: &str) 
                 .preserve_environment_context(),
         )
     );
+    Ok(())
+}
+
+/// Compare the model-visible declaration and result for the same lookup in both modes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn environment_info_tool_defers_facts_until_lookup() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let mut snapshots = Vec::new();
+    for (mode, code_mode) in [("Code Mode on", true), ("Code Mode off", false)] {
+        let server = start_mock_server().await;
+        let test = test_codex()
+            .with_config(move |config| {
+                configure_scenario_catalog(config);
+                config.workspace_roots = vec![config.cwd.clone()];
+                config
+                    .features
+                    .enable(Feature::DeferEnvironmentContext)
+                    .unwrap();
+                config
+                    .features
+                    .set_enabled(Feature::CodeMode, code_mode)
+                    .unwrap();
+                config
+                    .features
+                    .set_enabled(Feature::CodeModeOnly, code_mode)
+                    .unwrap();
+            })
+            .build_with_auto_env(&server)
+            .await?;
+        let selection = test.executor_environment().selection();
+        let args = json!({"environment_id": selection.environment_id}).to_string();
+        let call = if code_mode {
+            ev_custom_tool_call(
+                "info",
+                "exec",
+                &format!("text((await tools.environment_info({args})).status);"),
+            )
+        } else {
+            core_test_support::responses::ev_function_call("info", "environment_info", &args)
+        };
+        let mock = mount_sse_sequence(
+            &server,
+            vec![
+                sse(vec![call, ev_completed("lookup")]),
+                sse(vec![ev_completed("done")]),
+            ],
+        )
+        .await;
+        test.submit_turn_with_permission_profile(
+            "Is the workspace ready?",
+            PermissionProfile::workspace_write(),
+        )
+        .await?;
+
+        let requests = mock.requests();
+        let [first, second] = requests.as_slice() else {
+            panic!("expected a lookup and a follow-up request");
+        };
+        let first_body = first.body_json();
+        let mut second_body = second.body_json();
+        let name = if code_mode {
+            "exec"
+        } else {
+            "environment_info"
+        };
+        let tool = first_body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .expect("advertised lookup");
+        // The history formatter clips long lines. Keep the full declaration and
+        // direct JSON result visible so changes to nested fields are reviewable.
+        let (declaration, result) = if code_mode {
+            let description = tool["description"].as_str().unwrap();
+            let start = description
+                .find("### `environment_info`")
+                .expect("nested lookup");
+            let section = description[start..].split("\n### ").next().unwrap().trim();
+            (section.to_string(), String::new())
+        } else {
+            let input = second_body["input"]
+                .as_array_mut()
+                .expect("follow-up input");
+            let output = input.pop().expect("direct result");
+            assert_eq!(output["type"], "function_call_output");
+            let (text, _) = second
+                .function_call_output_content_and_success("info")
+                .unwrap();
+            let mut info: serde_json::Value = serde_json::from_str(&text.unwrap())?;
+            let cwd = selection.cwd.inferred_native_path_string();
+            if let Some(shell) = info.get_mut("shell") {
+                *shell = json!("<HOST_SHELL>");
+            }
+            info.sort_all_objects();
+            let mut declaration = tool.clone();
+            declaration.sort_all_objects();
+            let details = serde_json::to_string_pretty(&info)?
+                .replace(
+                    &serde_json::to_string(&selection.environment_id)?,
+                    r#""<ENVIRONMENT>""#,
+                )
+                .replace(serde_json::to_string(&cwd)?.trim_matches('"'), "<CWD>")
+                .replace(r"\\", "/");
+            let index = input.len();
+            (
+                serde_json::to_string_pretty(&declaration)?,
+                format!("\n{index:02}:function_call_output:\n{details}"),
+            )
+        };
+        let history = context_snapshot::format_context_snapshot(
+            mode,
+            &[
+                SnapshotEntry::body(&first_body),
+                SnapshotEntry::body(&second_body),
+            ],
+            &ContextSnapshotOptions::default()
+                .rewrite_known_segments()
+                .preserve_environment_context()
+                .normalize_environment_id(&selection.environment_id),
+        );
+        snapshots.push(format!(
+            "{history}{result}\n\n## Tool declaration\n{declaration}"
+        ));
+    }
+    insta::assert_snapshot!(snapshots.join("\n\n"));
     Ok(())
 }
 

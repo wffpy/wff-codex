@@ -208,6 +208,8 @@ pub enum Feature {
     WriteStdinApproval,
     /// Expose the built-in request_permissions tool.
     RequestPermissionsTool,
+    /// Let the root agent inspect and propose changes to live settings.
+    ConfigTools,
     /// Allow the model to request web searches that fetch live content.
     WebSearchRequest,
     /// Allow the model to request web searches that fetch cached content.
@@ -231,6 +233,8 @@ pub enum Feature {
     DeferredExecutor,
     /// Describe each selected environment's filesystem and permissions separately.
     PerEnvironmentContext,
+    /// Keep environment IDs in the prompt and expose details through the info tool.
+    DeferEnvironmentContext,
     /// Describe uniform workspace-write permissions without repeating paths or nested XML.
     CompactFilesystemContext,
     /// Use the current working directory for turn diff display paths.
@@ -276,6 +280,8 @@ pub enum Feature {
     MultiAgentV2,
     /// Keep spawn model choices in append-only context instead of tool descriptions.
     ModelCatalogInContext,
+    /// Expose the current spawn model choices through list_agent_models.
+    ModelCatalogLookup,
     /// Inherit client-defined dynamic tools in fresh V2 subagents.
     MultiAgentV2DynamicTools,
     /// Inherit configured thread environments instead of temporary turn selections.
@@ -1262,7 +1268,11 @@ pub const FEATURES: &[FeatureSpec] = &[
     FeatureSpec {
         id: Feature::TuiMultiBackend,
         key: "tui_multi_backend",
-        stage: Stage::UnderDevelopment,
+        stage: Stage::Experimental {
+            name: "Local and Cloud tasks",
+            menu_description: "Restart a local macOS or Linux TUI for /agents.",
+            announcement: "",
+        },
         default_enabled: false,
     },
     FeatureSpec {
@@ -1385,6 +1395,12 @@ pub const FEATURES: &[FeatureSpec] = &[
     FeatureSpec {
         id: Feature::PerEnvironmentContext,
         key: "per_environment_context",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
+    },
+    FeatureSpec {
+        id: Feature::DeferEnvironmentContext,
+        key: "defer_environment_context",
         stage: Stage::UnderDevelopment,
         default_enabled: false,
     },
@@ -1695,6 +1711,12 @@ pub const FEATURES: &[FeatureSpec] = &[
         default_enabled: false,
     },
     FeatureSpec {
+        id: Feature::ConfigTools,
+        key: "config_tools",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
+    },
+    FeatureSpec {
         id: Feature::UseLinuxSandboxBwrap,
         key: "use_linux_sandbox_bwrap",
         stage: Stage::Removed,
@@ -1831,6 +1853,12 @@ pub const FEATURES: &[FeatureSpec] = &[
     FeatureSpec {
         id: Feature::ModelCatalogInContext,
         key: "model_catalog_in_context",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
+    },
+    FeatureSpec {
+        id: Feature::ModelCatalogLookup,
+        key: "model_catalog_lookup",
         stage: Stage::UnderDevelopment,
         default_enabled: false,
     },

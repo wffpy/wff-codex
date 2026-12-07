@@ -14,6 +14,7 @@ use crate::context::world_state::AppsInstructionsState;
 use crate::context::world_state::CollaborationModeState;
 use crate::context::world_state::CompactPermissionsState;
 use crate::context::world_state::ContextWindowGuidanceState;
+use crate::context::world_state::EnvironmentContextMode;
 use crate::context::world_state::EnvironmentsInstructionsState;
 use crate::context::world_state::EnvironmentsState;
 use crate::context::world_state::ManagedDeveloperInstructionsState;
@@ -403,7 +404,18 @@ impl Session {
         }
         if turn_context.config.include_environment_context {
             world_state.host_roster_reader = self.host_roster_reader(turn_context).cloned();
-            let current_date = if turn_context.config.include_environment_context_time {
+            let mode = if turn_context
+                .config
+                .features
+                .enabled(Feature::DeferEnvironmentContext)
+            {
+                EnvironmentContextMode::Roster
+            } else {
+                EnvironmentContextMode::Inline
+            };
+            let current_date = if mode == EnvironmentContextMode::Inline
+                && turn_context.config.include_environment_context_time
+            {
                 self.read_clock_for_context(turn_context, "environment_date")
                     .await?
                     .map(|current_time| {
@@ -429,6 +441,7 @@ impl Session {
                     &step_context.environments,
                     current_date,
                     /*mapping*/ None,
+                    mode,
                 )
                 .await?
                 .with_subagents(environment_subagents),
@@ -535,7 +548,10 @@ impl Session {
             super::multi_agents::effective_multi_agent_mode(step_context),
         )
         .with_namespace(v2_namespace.clone());
-        if let Some(usage_hint_text) = super::multi_agents::usage_hint_text(step_context) {
+        if let Some(usage_hint_text) = super::multi_agents::usage_hint_text(
+            step_context,
+            self.services.local_agent_runtime.subagent_limit_override(),
+        ) {
             let usage_hint =
                 MultiAgentUsageHintState::new(usage_hint_text).with_namespace(v2_namespace.clone());
             multi_agent_mode = multi_agent_mode.with_usage_hint(&usage_hint);

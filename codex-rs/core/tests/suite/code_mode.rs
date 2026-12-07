@@ -62,6 +62,7 @@ use codex_protocol::models::PermissionProfile;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::InputModality;
 use codex_protocol::openai_models::ToolMode;
+use codex_protocol::permissions::NetworkSandboxPolicy;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::Op;
@@ -980,7 +981,6 @@ async fn code_mode_only_restricts_prompt_tools() -> Result<()> {
         vec![
             "exec".to_string(),
             "wait".to_string(),
-            "request_user_input".to_string(),
             "web_search".to_string()
         ]
     );
@@ -4265,7 +4265,6 @@ if (!tool) {
         vec![
             "exec".to_string(),
             "wait".to_string(),
-            "request_user_input".to_string(),
             "web_search".to_string()
         ]
     );
@@ -4650,6 +4649,79 @@ text(JSON.stringify(result));
         .expect("clock.curr_time should return current_time");
     assert_regex_match(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC$", current_time);
 
+    Ok(())
+}
+
+/// A single-environment cell can select fields from the current step's info object.
+/// Changing permissions between turns must be visible through the same tool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn code_mode_environment_info_tracks_turn_permissions() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = responses::start_mock_server().await;
+    let test = test_codex()
+        .with_config(|config| {
+            config.features.enable(Feature::CodeModeOnly).unwrap();
+            config
+                .features
+                .enable(Feature::DeferEnvironmentContext)
+                .unwrap();
+            config.workspace_roots = vec![config.cwd.clone()];
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    let selection = test.executor_environment().selection();
+    let cwd = selection.cwd.inferred_native_path_string();
+    let args = serde_json::json!({"environment_id": selection.environment_id});
+    let code = format!(
+        r#"
+const {{ id, status, cwd, filesystem, network }} = await tools.environment_info({args});
+const workspace = filesystem.entries.find(rule => rule.path === cwd && rule.access === "write");
+text({{ id, status, cwd, roots: filesystem.workspace_roots, workspace, access: network.access }});
+"#
+    );
+    for (network, access) in [
+        (NetworkSandboxPolicy::Restricted, "restricted"),
+        (NetworkSandboxPolicy::Enabled, "enabled"),
+    ] {
+        let profile = PermissionProfile::workspace_write_with(
+            &[],
+            network,
+            /*exclude_tmpdir_env_var*/ false,
+            /*exclude_slash_tmp*/ false,
+        );
+        let call_id = format!("info-{access}");
+        let mock = responses::mount_sse_sequence(
+            &server,
+            vec![
+                sse(vec![
+                    ev_custom_tool_call(&call_id, "exec", &code),
+                    ev_completed(&format!("lookup-{access}")),
+                ]),
+                sse(vec![ev_completed(&format!("done-{access}"))]),
+            ],
+        )
+        .await;
+        test.submit_turn_with_permission_profile(
+            "Check the current workspace and network",
+            profile,
+        )
+        .await?;
+
+        let (output, success) = custom_tool_output_body_and_success(&mock.requests()[1], &call_id);
+        assert_ne!(success, Some(false), "environment_info failed: {output}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&output)?,
+            serde_json::json!({
+                "id": selection.environment_id,
+                "status": "ready",
+                "cwd": cwd,
+                "roots": [cwd],
+                "workspace": {"path": cwd, "access": "write"},
+                "access": access,
+            })
+        );
+    }
     Ok(())
 }
 
@@ -8443,6 +8515,7 @@ async fn yielded_code_mode_tool_callbacks_keep_their_originating_step() -> Resul
         })
         .with_config(|config| {
             config.features.enable(Feature::CodeMode).unwrap();
+            config.features.enable(Feature::ConfigTools).unwrap();
         });
     let test = builder.build_with_auto_env(&server).await?;
     // A cannot invoke its editor until B is executing in the next turn.
@@ -8452,7 +8525,8 @@ async fn yielded_code_mode_tool_callbacks_keep_their_originating_step() -> Resul
     responses::mount_sse_once(&server, sse(vec![
         ev_response_created("resp-a"),
         ev_custom_tool_call("call-a", "exec", &format!(
-            "// @exec: {{\"yield_time_ms\": 1}}\n{barrier}\ntext('A_ORIGIN:' + (await tools.editor__apply_patch('A')).generation);"
+            "// @exec: {{\"yield_time_ms\": 1}}\n{barrier}\ntext('A_ORIGIN:' + (await tools.editor__apply_patch('A')).generation);\n\
+             await tools.codex_settings__update({{max_concurrent_subagents: 8}}).catch(e => text(String(e)));"
         )),
         ev_completed("resp-a"),
     ])).await;
@@ -8510,6 +8584,8 @@ async fn yielded_code_mode_tool_callbacks_keep_their_originating_step() -> Resul
     let a_output = function_tool_output_items(&live, "call-wait-a");
     assert!(text_item(&a_output, /*index*/ 0).starts_with("Script completed"));
     assert_eq!(text_item(&a_output, /*index*/ 1), "A_ORIGIN:1");
+    // A may finish its work but cannot open a settings confirmation in B.
+    assert!(text_item(&a_output, /*index*/ 2).contains("no longer active"));
     Ok(())
 }
 

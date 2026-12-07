@@ -991,6 +991,9 @@
             "concurrent_reasoning_summaries": {
               "type": "boolean"
             },
+            "config_tools": {
+              "type": "boolean"
+            },
             "connector_tool_result_passthrough": {
               "type": "boolean"
             },
@@ -1025,6 +1028,9 @@
               "type": "boolean"
             },
             "default_mode_request_user_input": {
+              "type": "boolean"
+            },
+            "defer_environment_context": {
               "type": "boolean"
             },
             "defer_goal_tools": {
@@ -1250,6 +1256,9 @@
               "type": "boolean"
             },
             "model_catalog_in_context": {
+              "type": "boolean"
+            },
+            "model_catalog_lookup": {
               "type": "boolean"
             },
             "multi_agent": {
@@ -3622,7 +3631,7 @@
           "type": "integer"
         },
         "disable_direct_message": {
-          "description": "Disable V2 direct-message tools while retaining automatic child results. V3 workers use `send_message` to report results, so V3 always includes it in the native tool set.",
+          "description": "Disable direct messages. V2 still delivers child results automatically. V3 workers need `post` to report results.",
           "type": "boolean"
         },
         "disable_native_tools": {
@@ -8528,6 +8537,9 @@
         "concurrent_reasoning_summaries": {
           "type": "boolean"
         },
+        "config_tools": {
+          "type": "boolean"
+        },
         "connector_tool_result_passthrough": {
           "type": "boolean"
         },
@@ -8562,6 +8574,9 @@
           "type": "boolean"
         },
         "default_mode_request_user_input": {
+          "type": "boolean"
+        },
+        "defer_environment_context": {
           "type": "boolean"
         },
         "defer_goal_tools": {
@@ -8787,6 +8802,9 @@
           "type": "boolean"
         },
         "model_catalog_in_context": {
+          "type": "boolean"
+        },
+        "model_catalog_lookup": {
           "type": "boolean"
         },
         "multi_agent": {
