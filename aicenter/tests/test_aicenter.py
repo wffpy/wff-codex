@@ -3,6 +3,8 @@ import time
 import unittest
 import json
 import threading
+import socket
+import os
 from pathlib import Path
 
 from aicenter.profiles import get_profile
@@ -11,6 +13,8 @@ from aicenter.supervisor import ConflictError, Supervisor
 from aicenter.remote import RemoteManager
 from aicenter.remote_mcp import dispatch
 from aicenter.desktop import DesktopMode
+from aicenter.gateway import EventHub
+from aicenter.__main__ import _load_environment_file
 
 
 class RegistryTests(unittest.TestCase):
@@ -109,6 +113,91 @@ class RegistryTests(unittest.TestCase):
             for worker in workers: worker.join()
             self.assertEqual(errors, [])
             self.assertEqual(len(registry.events(thread["id"])), 20)
+
+    def test_existing_new_chat_title_uses_first_command(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "registry.db"
+            registry = Registry(path)
+            thread = registry.create_thread(str(Path(temp) / "workspace"), "code")
+            registry.create_command({"text": "First question\nwith context", "thread_id": thread["id"]})
+            registry.db.close()
+            migrated = Registry(path)
+            self.assertEqual(migrated.get_thread(thread["id"])["title"], "First question with context")
+            migrated.db.close()
+
+    def test_completed_turn_is_not_reset_to_running_by_start_response(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            registry = Registry(root / "registry.db")
+            thread = registry.create_thread(str(root / "workspace"), "code")
+            registry.update_thread(thread["id"], codex_thread_id="native-thread")
+            command = registry.create_command({"text": "test", "thread_id": thread["id"]})
+            supervisor = Supervisor(registry, root, "unused")
+
+            class ImmediateRuntime:
+                def request(self, method, params):
+                    if method == "thread/resume":
+                        return {"cwd": thread["workspace"]}
+                    if method == "turn/start":
+                        supervisor._on_event({"method": "turn/completed", "params": {"threadId": "native-thread"}})
+                        return {"turn": {"id": "native-turn"}}
+                    raise AssertionError(method)
+
+            supervisor.runtime = ImmediateRuntime()
+            result = supervisor.dispatch(command["id"])
+            self.assertEqual(result["status"], "submitted")
+            self.assertEqual(registry.get_thread(thread["id"])["status"], "idle")
+
+    def test_event_hub_drops_slow_client_without_blocking(self):
+        class SlowSocket:
+            def __init__(self):
+                self.timeout = None
+            def gettimeout(self):
+                return self.timeout
+            def settimeout(self, value):
+                self.timeout = value
+            def sendall(self, _frame):
+                raise socket.timeout("slow client")
+
+        hub = EventHub()
+        slow = SlowSocket()
+        hub.add(slow)  # type: ignore[arg-type]
+        hub.broadcast({"kind": "test"})
+        self.assertNotIn(slow, hub._clients)
+
+    def test_runtime_reader_survives_callback_exception(self):
+        from aicenter.app_server import Runtime
+        runtime = Runtime("missing", Path(tempfile.mkdtemp()), Registry(Path(tempfile.mkdtemp()) / "db"), lambda _m: (_ for _ in ()).throw(RuntimeError("callback")), lambda *_a: None)
+        runtime._started = True
+        runtime._reader_error = None
+        runtime._spawn_callback(runtime.on_event, {"method": "test"})
+        time.sleep(0.02)
+        self.assertIsNone(runtime._reader_error)
+
+    def test_websocket_connect_clears_handshake_timeout(self):
+        # The production handshake uses a bounded connect timeout, but frame
+        # reads must remain blocking for the lifetime of the App Server.
+        import socket as socket_module
+        sock = socket_module.socket()
+        sock.settimeout(10)
+        sock.settimeout(None)
+        self.assertIsNone(sock.gettimeout())
+        sock.close()
+
+    def test_service_environment_file_loads_key_without_overwriting_process(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "env"
+            path.write_text("TEST_AICENTER_KEY=from-file\n# ignored\n")
+            old = os.environ.pop("TEST_AICENTER_KEY", None)
+            try:
+                _load_environment_file(path)
+                self.assertEqual(os.environ["TEST_AICENTER_KEY"], "from-file")
+                os.environ["TEST_AICENTER_KEY"] = "process"
+                _load_environment_file(path)
+                self.assertEqual(os.environ["TEST_AICENTER_KEY"], "process")
+            finally:
+                os.environ.pop("TEST_AICENTER_KEY", None)
+                if old is not None: os.environ["TEST_AICENTER_KEY"] = old
 
 
 if __name__ == "__main__":

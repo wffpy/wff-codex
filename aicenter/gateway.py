@@ -38,14 +38,20 @@ class EventHub:
         data = json.dumps(event, ensure_ascii=True).encode()
         frame = self._frame(data)
         with self._lock:
-            dead = []
-            for sock in self._clients:
-                try:
-                    sock.sendall(frame)
-                except OSError:
-                    dead.append(sock)
-            for sock in dead:
-                self._clients.discard(sock)
+            clients = tuple(self._clients)
+        dead = []
+        for sock in clients:
+            try:
+                previous_timeout = sock.gettimeout()
+                sock.settimeout(0.25)
+                sock.sendall(frame)
+                sock.settimeout(previous_timeout)
+            except OSError:
+                dead.append(sock)
+        if dead:
+            with self._lock:
+                for sock in dead:
+                    self._clients.discard(sock)
 
     @staticmethod
     def _frame(data: bytes) -> bytes:
@@ -97,8 +103,8 @@ class Gateway:
                     self._json(200, {
                         "ok": True,
                         "version": __version__,
-                        "runtime": gateway.supervisor.runtime is not None,
-                        "runtimeError": gateway.supervisor.runtime_error,
+                        "runtime": gateway.supervisor.runtime is not None and gateway.supervisor.runtime.healthy(),
+                        "runtimeError": gateway.supervisor.runtime_error or (gateway.supervisor.runtime._reader_error if gateway.supervisor.runtime else None),
                         "codexBin": gateway.supervisor.codex_bin,
                         "protocol": PROTOCOL,
                     })
@@ -106,13 +112,16 @@ class Gateway:
                 if self.path == "/api/v1/threads" or self.path.startswith("/threads"):
                     self._json(200, gateway.registry.list_threads())
                     return
+                if self.path == "/api/v1/projects":
+                    self._json(200, {"data": gateway.registry.list_projects()})
+                    return
                 if self.path.startswith("/api/v1/threads/"):
                     thread_id = self.path.split("/")[4]
                     thread = gateway.registry.get_thread(thread_id)
                     if not thread:
                         self._json(404, {"error": "thread not found"})
                         return
-                    result = {"thread": thread, "events": gateway.registry.events(thread_id)}
+                    result = {"thread": thread, "events": gateway.registry.events(thread_id), "commands": gateway.registry.history_for_thread(thread_id), "project": gateway.registry.get_project(thread.get("project_id")) if thread.get("project_id") else None}
                     if gateway.supervisor.runtime and thread.get("codex_thread_id"):
                         try:
                             result["native"] = gateway.supervisor.runtime.request("thread/read", {"threadId": thread["codex_thread_id"], "includeTurns": True})
@@ -147,6 +156,12 @@ class Gateway:
                     if self.path in ("/api/v1/commands", "/commands"):
                         result = gateway.supervisor.submit(body)
                         self._json(202, result)
+                        return
+                    if self.path == "/api/v1/projects":
+                        title = str(body.get("title", "")).strip()
+                        if not title:
+                            raise ValueError("title is required")
+                        self._json(201, gateway.registry.create_project(title))
                         return
                     if self.path.startswith("/api/v1/commands/") and self.path.endswith("/disposition"):
                         command_id = self.path.split("/")[4]

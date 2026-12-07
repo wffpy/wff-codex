@@ -39,6 +39,7 @@ class Registry:
                     profile TEXT NOT NULL,
                     status TEXT NOT NULL,
                     mode TEXT NOT NULL DEFAULT 'online',
+                    project_id TEXT,
                     parent_thread_id TEXT,
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL
@@ -123,7 +124,23 @@ class Registry:
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS projects (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
                 """
+            )
+            columns = {row[1] for row in self.db.execute("PRAGMA table_info(threads)").fetchall()}
+            if "project_id" not in columns:
+                self.db.execute("ALTER TABLE threads ADD COLUMN project_id TEXT")
+            self.db.execute(
+                """UPDATE threads SET title = substr(replace(
+                    (SELECT text FROM commands WHERE commands.thread_id = threads.id
+                     ORDER BY created_at LIMIT 1), char(10), ' '), 1, 48)
+                   WHERE title = 'New chat' AND EXISTS
+                    (SELECT 1 FROM commands WHERE commands.thread_id = threads.id)"""
             )
 
     @staticmethod
@@ -142,12 +159,12 @@ class Registry:
             (entity_type, entity_id, action, json.dumps(payload, ensure_ascii=True), now()),
         )
 
-    def create_thread(self, workspace: str, profile: str, runtime_group: str = "default", mode: str = "online", parent_thread_id: str | None = None, thread_id: str | None = None) -> dict[str, Any]:
+    def create_thread(self, workspace: str, profile: str, runtime_group: str = "default", mode: str = "online", parent_thread_id: str | None = None, thread_id: str | None = None, title: str = "New chat", project_id: str | None = None) -> dict[str, Any]:
         thread_id = thread_id or str(uuid.uuid4())
         timestamp = now()
         self._execute(
-            "INSERT INTO threads(id,title,workspace,runtime_group,profile,status,mode,parent_thread_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
-            (thread_id, "New chat", workspace, runtime_group, profile, "created", mode, parent_thread_id, timestamp, timestamp),
+            "INSERT INTO threads(id,title,workspace,runtime_group,profile,status,mode,project_id,parent_thread_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (thread_id, title, workspace, runtime_group, profile, "created", mode, project_id, parent_thread_id, timestamp, timestamp),
         )
         self.audit("thread", thread_id, "created", {"workspace": workspace, "profile": profile})
         return self.get_thread(thread_id)  # type: ignore[return-value]
@@ -162,8 +179,23 @@ class Registry:
             seq = self.db.execute("SELECT COALESCE(MAX(id),0) FROM events").fetchone()[0]
         return {"data": [dict(row) for row in rows], "registrySeq": seq}
 
+    def create_project(self, title: str, project_id: str | None = None) -> dict[str, Any]:
+        project_id = project_id or str(uuid.uuid4())
+        timestamp = now()
+        self._execute("INSERT INTO projects(id,title,created_at,updated_at) VALUES(?,?,?,?)", (project_id, title.strip() or "New project", timestamp, timestamp))
+        return self.get_project(project_id)  # type: ignore[return-value]
+
+    def get_project(self, project_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            return self._row(self.db.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone())
+
+    def list_projects(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self.db.execute("SELECT * FROM projects ORDER BY updated_at DESC").fetchall()
+        return [dict(row) for row in rows]
+
     def update_thread(self, thread_id: str, **fields: Any) -> dict[str, Any] | None:
-        allowed = {"title", "codex_thread_id", "status", "profile", "mode", "workspace", "parent_thread_id"}
+        allowed = {"title", "codex_thread_id", "status", "profile", "mode", "workspace", "project_id", "parent_thread_id"}
         changes = {key: value for key, value in fields.items() if key in allowed}
         if not changes:
             return self.get_thread(thread_id)
@@ -212,6 +244,9 @@ class Registry:
     def commands_for_thread(self, thread_id: str) -> list[dict[str, Any]]:
         rows = self.db.execute("SELECT * FROM commands WHERE thread_id=? ORDER BY created_at DESC", (thread_id,)).fetchall()
         return [dict(row) for row in rows]
+
+    def history_for_thread(self, thread_id: str) -> list[dict[str, Any]]:
+        return self.commands_for_thread(thread_id)[::-1]
 
     def append_event(self, thread_id: str, kind: str, payload: Any, epoch: int = 1) -> dict[str, Any]:
         # Sequence allocation and insertion must share one transaction. Native

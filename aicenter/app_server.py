@@ -9,6 +9,7 @@ import socket
 import subprocess
 import threading
 import time
+import traceback
 from pathlib import Path
 from typing import Any, Callable
 
@@ -34,6 +35,7 @@ class Runtime:
         self._lock = threading.RLock()
         self._reader: threading.Thread | None = None
         self._started = False
+        self._reader_error: str | None = None
 
     def start(self) -> None:
         with self._lock:
@@ -63,12 +65,17 @@ class Runtime:
                 self.stop()
                 raise AppServerError(f"could not connect to app-server: {last_error}")
             self._started = True
+            self._reader_error = None
             self._reader = threading.Thread(target=self._read_loop, name=f"aicenter-runtime-{self.runtime_id}", daemon=True)
             self._reader.start()
-            self.request("initialize", {
-                "clientInfo": {"name": "aicenter", "title": "AICenter Gateway", "version": "0.1.0"},
-                "capabilities": {"experimentalApi": True, "mcpServerOpenaiFormElicitation": True, "requiredHumanApproval": True},
-            })
+            try:
+                self.request("initialize", {
+                    "clientInfo": {"name": "aicenter", "title": "AICenter Gateway", "version": "0.1.0"},
+                    "capabilities": {"experimentalApi": True, "mcpServerOpenaiFormElicitation": True, "requiredHumanApproval": True},
+                }, timeout=300)
+            except Exception:
+                self.stop()
+                raise
             self.notify("initialized", {})
 
     def stop(self) -> None:
@@ -84,30 +91,82 @@ class Runtime:
                 except subprocess.TimeoutExpired:
                     self.process.kill()
             self.process = None
+            self._reader = None
+
+    def healthy(self) -> bool:
+        return self._started and self.ws is not None and self._reader is not None and self._reader.is_alive() and self._reader_error is None
 
     def _read_loop(self) -> None:
+        closed_reason = "app-server reader stopped"
+        debug_path = self.codex_home / "aicenter-runtime-debug.log"
+        def debug(line: str) -> None:
+            try:
+                with debug_path.open("a", encoding="utf-8") as handle:
+                    handle.write(f"{time.time():.3f} {line}\n")
+            except OSError:
+                pass
+        debug("reader-start")
         while self.ws is not None and self._started:
             try:
                 opcode, payload = self.ws.recv()
+                debug(f"frame opcode={opcode} bytes={len(payload)}")
                 if opcode == 0x8:
+                    closed_reason = "app-server websocket closed"
                     break
                 if opcode == 0x9:
                     continue
                 if opcode != 0x1:
                     continue
                 message = json.loads(payload.decode("utf-8"))
+                debug(f"message method={message.get('method')} id={message.get('id')} has_result={'result' in message} has_error={'error' in message}")
                 if "id" in message and ("result" in message or "error" in message):
                     request_id = str(message["id"])
                     waiter = self._pending.get(request_id)
                     if waiter:
                         waiter.put(message)
                 elif "method" in message and "id" in message:
-                    self.on_request(self, message)
+                    self._spawn_callback(self.on_request, self, message)
                 else:
-                    self.on_event(message)
-            except (OSError, WebSocketError, json.JSONDecodeError) as exc:
-                self.on_event({"method": "aicenter/runtimeError", "params": {"error": str(exc), "runtimeId": self.runtime_id}})
+                    self._spawn_callback(self.on_event, message)
+            except (OSError, WebSocketError) as exc:
+                closed_reason = str(exc)
+                debug(f"reader-error {type(exc).__name__}: {exc}")
+                self._spawn_callback(
+                    self.on_event,
+                    {"method": "aicenter/runtimeError", "params": {"error": str(exc), "runtimeId": self.runtime_id}},
+                )
                 break
+            except Exception as exc:
+                # A malformed notification or callback-side programming error
+                # must not stop delivery of later JSON-RPC responses.
+                self._reader_error = str(exc)
+                debug(f"reader-unhandled {type(exc).__name__}: {exc}")
+                self._spawn_callback(
+                    self.on_event,
+                    {"method": "aicenter/runtimeError", "params": {"error": str(exc), "runtimeId": self.runtime_id}},
+                )
+                continue
+        if self._started:
+            self._reader_error = closed_reason
+            debug(f"reader-stop {closed_reason}")
+            self._spawn_callback(
+                self.on_event,
+                {"method": "aicenter/runtimeError", "params": {"error": closed_reason, "runtimeId": self.runtime_id}},
+            )
+
+    def _spawn_callback(self, callback: Callable[..., None], *args: Any) -> None:
+        """Keep user-facing projections off the RPC reader thread.
+
+        A slow browser socket or SQLite projection must never prevent the
+        reader from delivering the response that a pending RPC is waiting for.
+        """
+        def run() -> None:
+            try:
+                callback(*args)
+            except Exception:
+                traceback.print_exc()
+
+        threading.Thread(target=run, name=f"aicenter-runtime-callback-{self.runtime_id}", daemon=True).start()
 
     def request(self, method: str, params: dict[str, Any] | None = None, timeout: float = 120) -> dict[str, Any]:
         with self._lock:

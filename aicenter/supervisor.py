@@ -37,15 +37,6 @@ class Supervisor:
         try:
             self.runtime.start()
             self.runtime_error = None
-            # Rejoin durable Codex threads after an adapter restart.  This is
-            # deliberately read-only with respect to queued commands.
-            for thread in self.registry.list_threads()["data"]:
-                if thread.get("codex_thread_id"):
-                    try:
-                        self._resume_native_thread(thread, get_profile(thread["profile"]))
-                    except Exception as exc:
-                        self.registry.update_thread(thread["id"], status="unknown")
-                        self.registry.audit("thread", thread["id"], "resume_unknown", {"error": str(exc)})
         except Exception as exc:
             # The Gateway remains usable for registry/queue inspection when Codex
             # is not installed. Commands fail before any native RPC is sent and
@@ -78,7 +69,18 @@ class Supervisor:
             raise ValueError("thread not found")
         if not thread_id:
             thread_id = str(uuid.uuid4())
-            self.registry.create_thread(str(self.root / "workspaces" / thread_id), profile.name, thread_id=thread_id)
+            project_id = payload.get("project_id")
+            if project_id and not self.registry.get_project(project_id):
+                raise ValueError("project not found")
+            title = text[:48].replace("\n", " ").strip() or "New chat"
+            self.registry.create_thread(str(self.root / "workspaces" / thread_id), profile.name, thread_id=thread_id, title=title, project_id=project_id)
+        else:
+            existing_thread = self.registry.get_thread(thread_id)
+            project_id = payload.get("project_id")
+            if project_id and not self.registry.get_project(project_id):
+                raise ValueError("project not found")
+            if existing_thread and existing_thread["title"] == "New chat":
+                self.registry.update_thread(thread_id, title=text[:48].replace("\n", " ").strip() or "New chat")
         command = self.registry.create_command({**payload, "profile": profile.name, "thread_id": thread_id})
         self._dispatch_async(command["id"])
         return self.registry.get_command(command["id"])  # type: ignore[return-value]
@@ -102,6 +104,7 @@ class Supervisor:
                 native_thread_id = thread.get("codex_thread_id")
                 if not native_thread_id:
                     raise AppServerError("thread mapping is unavailable")
+                self.registry.update_thread(thread["id"], status="running")
                 if command["mode"] == "steer":
                     params = {"threadId": native_thread_id, "expectedTurnId": command["expected_turn_id"], "input": [{"type": "text", "text": command["text"]}], "clientUserMessageId": command["id"]}
                     sent_to_native = True
@@ -114,7 +117,6 @@ class Supervisor:
                     response = self.runtime.request("turn/start", params)
                     native_turn_id = response.get("turn", {}).get("id") or response.get("turnId")
                 self.registry.update_command(command_id, status="submitted", native_turn_id=native_turn_id)
-                self.registry.update_thread(thread["id"], status="running")
                 self._emit(thread["id"], "command/submitted", {"command": self.registry.get_command(command_id), "native": response})
         except Exception as exc:
             # If an RPC may have reached Codex, the only safe business outcome is unknown.
@@ -130,6 +132,8 @@ class Supervisor:
             if thread:
                 if not thread.get("codex_thread_id"):
                     self._start_native_thread(thread, profile)
+                else:
+                    self._resume_native_thread(thread, profile)
                 return self.registry.get_thread(thread["id"])  # type: ignore[return-value]
         thread_id = command.get("thread_id") or self.registry.create_thread(str(self.root / "workspaces" / command["id"]), profile.name)["id"]
         thread = self.registry.get_thread(thread_id)

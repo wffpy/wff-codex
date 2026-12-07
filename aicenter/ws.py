@@ -51,6 +51,9 @@ class WebSocket:
         expected = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
         if f"sec-websocket-accept: {expected}".lower() not in header.lower():
             raise WebSocketError("invalid websocket accept")
+        # The connect timeout must not carry over to the long-lived frame
+        # reader. Otherwise a healthy idle App Server disconnects after 10s.
+        sock.settimeout(None)
         return cls(sock)
 
     def send_text(self, text: str) -> None:

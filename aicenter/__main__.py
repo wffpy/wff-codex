@@ -13,6 +13,23 @@ from .supervisor import Supervisor
 from .protocol import PROTOCOL
 
 
+def _load_environment_file(path: Path) -> None:
+    """Load service-owned non-exported credentials before App Server spawn."""
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip("'\"")
+        if key and key.isidentifier():
+            os.environ.setdefault(key, value)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="python -m aicenter")
     parser.add_argument("--root", default=os.environ.get("AICENTER_ROOT", ".aicenter"))
@@ -22,6 +39,7 @@ def main() -> None:
     parser.add_argument("--max-turns", type=int, default=int(os.environ.get("AICENTER_MAX_TURNS", "4")))
     args = parser.parse_args()
     root = Path(args.root).resolve()
+    _load_environment_file(Path(os.environ.get("AICENTER_ENV_FILE", "/etc/aicenter/deepseek.env")))
     registry = Registry(root / "registry.db")
     supervisor = Supervisor(registry, root, args.codex_bin, args.max_turns)
     remote_hosts = {}

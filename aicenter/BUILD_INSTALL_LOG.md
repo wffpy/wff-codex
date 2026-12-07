@@ -127,3 +127,29 @@ fresh direct Supervisor and standalone HTTP Gateway test then reached
 `submitted` with a native turn id. The final remote public smoke call was not
 executed because the SSH command approval window expired; it is not treated as
 an application result.
+
+The App Server release can take several minutes on first startup while it
+opens and migrates persistent `CODEX_HOME` databases. Runtime initialization
+therefore waits up to 300 seconds; a timeout cleans up the child process and
+health reports `runtime=false` instead of presenting a stale runtime.
+
+The WebSocket transport also restores blocking mode after the 10-second
+handshake timeout. Without this, an idle healthy App Server caused the reader
+thread to exit exactly 10 seconds after connection, making later
+`thread/start` calls appear to time out.
+
+Final verification on 2026-12-07:
+
+- Direct DeepSeek Responses request: HTTP 200, `deepseek-flash`, output `READY`.
+- REST command: `submitted`, native turn id assigned, effective provider
+  `deepseek` and model `deepseek-flash`.
+- Browser page: WebSocket showed `已连接`; the rendered transcript showed
+  `thread started · deepseek/deepseek-flash`, `command ... · submitted`,
+  `助手: READY`, and `turn completed`.
+- The first browser run exposed that the Gateway process did not inherit
+  `DEEPSEEK_API_KEY`; AICenter now loads `/etc/aicenter/deepseek.env` at
+  startup, while preserving an existing process environment value.
+
+Startup no longer resumes every historical thread concurrently. Historical
+threads are resumed on demand when their next command targets them; this keeps
+old or corrupted sessions from blocking a fresh App Server runtime.

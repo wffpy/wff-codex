@@ -9,6 +9,7 @@ Group=aicenter
 WorkingDirectory=/srv/aicenter/aicenter
 Environment=AICENTER_ROOT=/srv/aicenter
 Environment=AICENTER_CODEX_BIN=/usr/local/bin/codex
+EnvironmentFile=-/etc/aicenter/deepseek.env
 ExecStart=/usr/bin/python3 -m aicenter --host 127.0.0.1 --port 8787
 Restart=on-failure
 RestartSec=3
