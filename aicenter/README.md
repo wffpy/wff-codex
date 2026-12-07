@@ -22,6 +22,9 @@ by the service account.
 - `POST /api/v1/commands/{id}/disposition`: `reconcile`, `link`, or `abandon`
   for an `unknown` command.
 - `GET /api/v1/threads`: thread projection and registry cursor.
+- `GET /api/v1/threads/{id}`: the thread's Command history, native history,
+  and replay events for restoring the browser after switching or refreshing.
+- `GET /api/v1/projects`, `POST /api/v1/projects`: project grouping for chats.
 - `GET /api/v1/requests`, `POST /api/v1/requests/{id}/resolve`: native approval
   and input requests.
 - `POST /api/v1/remote/operations` and `/approve`: registered-host operations.
@@ -31,6 +34,9 @@ by the service account.
 The browser at `/` is the online desktop/mobile surface.  Its mode selector
 keeps online/local state separate; local mode is intentionally an extension
 point for the host desktop app and never uploads local history.
+Projects group chats in the sidebar; every chat keeps its own workspace and
+Codex thread. The first command supplies a default chat title. Enter sends;
+Shift+Enter inserts a newline.
 
 ## Trusted Remote MCP
 
