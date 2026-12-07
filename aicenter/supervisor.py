@@ -120,11 +120,11 @@ class Supervisor:
         except Exception as exc:
             attempted = self.registry.get_command(command_id)["status"] == "dispatching"
             status = "unknown" if (attempted and not isinstance(exc, AppServerRpcError)) or isinstance(exc, AppServerTimeout) else "failed"
-            self.registry.update_command(command_id, status=status, error=str(exc))
+            failed_command = self.registry.update_command(command_id, status=status, error=str(exc))
             if status == "failed" and command.get("thread_id"):
                 self.registry.update_thread(command["thread_id"], status="idle")
             if command and command.get("thread_id"):
-                self._emit(command["thread_id"], "command/status", {"commandId": command_id, "status": status, "error": str(exc)})
+                self._emit(command["thread_id"], "command/status", {"commandId": command_id, "status": status, "error": str(exc), "command": failed_command})
         return self.registry.get_command(command_id)
 
     def _submit_native_turn(self, command: dict[str, Any], thread: dict[str, Any], profile: Any, command_id: str) -> None:
@@ -151,6 +151,12 @@ class Supervisor:
         if command.get("thread_id"):
             thread = self.registry.get_thread(command["thread_id"])
             if thread:
+                profile.permission_config(thread["workspace"], self.root)
+                workspace = Path(thread["workspace"])
+                if not workspace.is_dir():
+                    workspace.mkdir(parents=True, exist_ok=True)
+                    self.registry.audit("thread", thread["id"], "workspace_recreated", {"workspace": str(workspace)})
+                (workspace / ".aicenter-tmp").mkdir(parents=True, exist_ok=True)
                 if not thread.get("codex_thread_id"):
                     self._start_native_thread(thread, profile)
                 else:

@@ -245,6 +245,7 @@ function updateCommand(command) {
   if (index < 0) {state.commands.push(command); return;}
   const previous = state.commands[index];
   if (previous.updated_at && command.updated_at && previous.updated_at > command.updated_at) return;
+  if (['failed','unknown','abandoned','submitted'].includes(previous.status) && ['queued','dispatching'].includes(command.status)) return;
   state.commands[index] = {...previous, ...command};
 }
 
@@ -253,7 +254,7 @@ function ingestEvent(event) {
   const params = message.params || {};
   const method = message.method || event.kind;
   if (event.kind === 'command/submitted' && message.command) updateCommand(message.command);
-  if (event.kind === 'command/status') updateCommand({id:message.commandId,status:message.status,error:message.error});
+  if (event.kind === 'command/status') updateCommand(message.command || {id:message.commandId,status:message.status,error:message.error});
   if (method === 'turn/started') state.activeTurnId = params.turn?.id || null;
   if (method === 'turn/completed') {
     if (state.activeTurnId === params.turn?.id) state.activeTurnId = null;

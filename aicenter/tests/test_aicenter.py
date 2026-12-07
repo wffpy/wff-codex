@@ -183,6 +183,31 @@ class RegistryTests(unittest.TestCase):
             result = supervisor.dispatch(command["id"])
             self.assertEqual(result["status"], "submitted")
             self.assertEqual(registry.get_thread(thread["id"])["status"], "idle")
+            self.assertTrue(Path(thread["workspace"]).is_dir())
+            self.assertTrue((Path(thread["workspace"]) / ".aicenter-tmp").is_dir())
+
+    def test_failed_resume_emits_persisted_command_status(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            registry = Registry(root / "registry.db")
+            thread = registry.create_thread(str(root / "workspaces" / "chats" / "old"), "code")
+            registry.update_thread(thread["id"], codex_thread_id="native-thread")
+            command = registry.create_command({"text": "retry", "thread_id": thread["id"]})
+            supervisor = Supervisor(registry, root, "unused")
+            emitted = []
+            supervisor.broadcast = emitted.append
+
+            class FailedRuntime:
+                def request(self, method, _params):
+                    raise ValueError(f"{method} unavailable")
+
+            supervisor.runtime = FailedRuntime()
+            result = supervisor.dispatch(command["id"])
+            self.assertEqual(result["status"], "failed")
+            self.assertTrue(Path(thread["workspace"]).is_dir())
+            status_event = next(event for event in emitted if event.get("kind") == "command/status")
+            self.assertEqual(status_event["payload"]["command"]["status"], "failed")
+            self.assertEqual(status_event["payload"]["command"]["updated_at"], result["updated_at"])
 
     def test_permission_profile_denies_other_workspaces_and_model_key(self):
         with tempfile.TemporaryDirectory() as temp:
