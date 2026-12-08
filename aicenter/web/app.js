@@ -10,9 +10,16 @@ const PROFILE_BOUNDARIES = {
 };
 const APPROVAL_BOUNDARIES = {
   ask: '请求逐项审批',
-  approve: '由 auto-review 审查请求',
-  full: '不询问；仍限当前工作区',
+  approve: 'auto-review 审查后放行',
+  full: '不询问后续轮次；仍限当前工作区',
 };
+const APPROVAL_MODE_DEFAULT = 'approve';
+if (localStorage.getItem('aicenter.approvalModeVersion') !== 'auto-review-default-v1') {
+  if (localStorage.getItem('aicenter.approvalMode') === 'ask') {
+    localStorage.setItem('aicenter.approvalMode', APPROVAL_MODE_DEFAULT);
+  }
+  localStorage.setItem('aicenter.approvalModeVersion', 'auto-review-default-v1');
+}
 
 const state = {
   selected: localStorage.getItem('aicenter.thread') || null,
@@ -270,7 +277,7 @@ function setTitle() {
   $('profile').value = state.thread?.profile || localStorage.getItem('aicenter.profile') || 'code';
   $('profile').disabled = !!state.thread;
   $('profile-boundary').textContent = PROFILE_BOUNDARIES[$('profile').value];
-  $('approval-mode').value = state.thread?.approval_mode || localStorage.getItem('aicenter.approvalMode') || 'ask';
+  $('approval-mode').value = state.thread?.approval_mode || localStorage.getItem('aicenter.approvalMode') || APPROVAL_MODE_DEFAULT;
   $('approval-boundary').textContent = APPROVAL_BOUNDARIES[$('approval-mode').value];
   $('steer').disabled = !state.runtime || !state.activeTurnId;
   updateSendButton();
@@ -1071,12 +1078,29 @@ function bindUI() {
   $('close-search').addEventListener('click',()=>{$('search-bar').hidden=true;$('search-input').value='';state.search='';applySearch();});
   $('search-input').addEventListener('input',event=>{state.search=event.target.value;applySearch();});
   $('profile').addEventListener('change',()=>{localStorage.setItem('aicenter.profile',$('profile').value);setTitle();});
-  $('approval-mode').addEventListener('change',event=>{
-    if(event.target.value==='full'&&!window.confirm('Full access 将不再询问命令审批，但仍受当前 chat 工作区和运行时网络策略限制。继续？')) {
-      event.target.value=state.thread?.approval_mode||localStorage.getItem('aicenter.approvalMode')||'ask';
+  $('approval-mode').addEventListener('change',async event=>{
+    const threadId=state.thread?.id;
+    const previous=state.thread?.approval_mode||localStorage.getItem('aicenter.approvalMode')||APPROVAL_MODE_DEFAULT;
+    if(event.target.value==='full'&&!window.confirm('Full access 将对后续轮次关闭命令审批，但仍受当前 chat 工作区和网络策略限制。继续？')) {
+      event.target.value=previous;
+      return;
     }
-    localStorage.setItem('aicenter.approvalMode',event.target.value);
-    $('approval-boundary').textContent=APPROVAL_BOUNDARIES[event.target.value];
+    const approvalMode=event.target.value;
+    localStorage.setItem('aicenter.approvalMode',approvalMode);
+    $('approval-boundary').textContent=APPROVAL_BOUNDARIES[approvalMode];
+    if(!threadId)return;
+    try {
+      const updated=await jsonPost(`/threads/${encodeURIComponent(threadId)}/approval-mode`,{approval_mode:approvalMode});
+      if(state.thread?.id===threadId)state.thread.approval_mode=updated.approval_mode;
+      const item=state.threads.find(thread=>thread.id===threadId);
+      if(item)item.approval_mode=updated.approval_mode;
+    } catch(error) {
+      if(state.thread?.id===threadId)event.target.value=state.thread.approval_mode||previous;
+      const saved=state.thread?.approval_mode||previous;
+      localStorage.setItem('aicenter.approvalMode',saved);
+      $('approval-boundary').textContent=APPROVAL_BOUNDARIES[saved];
+      showRuntimeNote(error.message);
+    }
   });
   $('composer').addEventListener('submit',event=>{event.preventDefault();submitCommand();});
   $('send').addEventListener('click',event=>{

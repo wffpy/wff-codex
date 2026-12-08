@@ -57,6 +57,21 @@ class Supervisor:
         if self.runtime:
             self.runtime.stop()
 
+    def set_approval_mode(self, thread_id: str, mode: str) -> dict[str, Any]:
+        thread = self.registry.get_thread(thread_id)
+        if not thread:
+            raise ValueError("thread not found")
+        if thread.get("automation_run_id"):
+            raise ValueError("automation run approval mode is managed by its Automation")
+        approval_mode = get_approval_mode(mode)
+        updated = self.registry.update_thread(thread_id, approval_mode=approval_mode)
+        self.registry.audit("thread", thread_id, "approval_mode_changed", {
+            "approvalMode": approval_mode,
+            "effective": "next_turn",
+        })
+        self.broadcast({"kind": "registry/changed"})
+        return updated  # type: ignore[return-value]
+
     def submit(self, payload: dict[str, Any], *, internal: bool = False) -> dict[str, Any]:
         command_id = payload.get("id")
         if command_id:

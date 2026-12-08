@@ -381,6 +381,11 @@ class Gateway:
                         result = gateway.supervisor.submit(body)
                         self._json(202, result)
                         return
+                    if self.path.startswith("/api/v1/threads/") and self.path.endswith("/approval-mode"):
+                        thread_id = self.path.split("/")[4]
+                        result = gateway.supervisor.set_approval_mode(thread_id, body.get("approval_mode", ""))
+                        self._json(200, result)
+                        return
                     if self.path == "/api/v1/projects":
                         title = str(body.get("title", "")).strip()
                         if not title:

@@ -770,6 +770,13 @@ class RegistryTests(unittest.TestCase):
                 connection.request("POST", "/api/v1/projects", body='{"title":"Allowed"}', headers={"Origin": f"http://127.0.0.1:{server.server_port}", "Content-Type": "application/json"})
                 self.assertEqual(response_status(), 201)
                 self.assertEqual(len(registry.list_projects()), 1)
+                thread = registry.create_thread(str(root / "workspaces" / "chats" / "approval-mode"), "code")
+                connection.request("POST", f"/api/v1/threads/{thread['id']}/approval-mode", body='{"approval_mode":"full"}', headers={"Origin": f"http://127.0.0.1:{server.server_port}", "Content-Type": "application/json"})
+                self.assertEqual(response_status(), 200)
+                self.assertEqual(registry.get_thread(thread["id"])["approval_mode"], "full")
+                connection.request("POST", f"/api/v1/threads/{thread['id']}/approval-mode", body='{"approval_mode":"unlisted"}', headers={"Origin": f"http://127.0.0.1:{server.server_port}", "Content-Type": "application/json"})
+                self.assertEqual(response_status(), 400)
+                self.assertEqual(registry.get_thread(thread["id"])["approval_mode"], "full")
                 connection.close()
             finally:
                 server.shutdown()
