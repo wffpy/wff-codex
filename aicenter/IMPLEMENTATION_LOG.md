@@ -14,6 +14,9 @@
 - Regression coverage verifies queued cancellation wins the dispatch claim,
   running interruption is bound to its expected native turn, and a stale turn
   id cannot interrupt a newer turn.
+- End-to-end staging verification started two isolated 300-second `sleep`
+  turns, clicked the dashed stop control, observed “本轮任务已停止”, and
+  confirmed both native history records ended with status `interrupted`.
 
 ## 2026-12-08: manual approval options
 
