@@ -600,7 +600,7 @@ class RegistryTests(unittest.TestCase):
             self.assertEqual(automation_fs[str(automation_work.resolve())], "write")
             self.assertEqual(automation_fs[str(automation_env.resolve())], "write")
             automation_network = profile.permission_config(str(automation_work), root, str(automation_env))["permissions"]["aicenter_workspace"]["network"]
-            self.assertFalse(automation_network["enabled"])
+            self.assertTrue(automation_network["enabled"])
             self.assertNotIn(str(root / "workspaces" / "automation" / "two"), automation_fs)
             with self.assertRaises(ValueError):
                 profile.permission_config(str(automation_work), root, str(root / "workspaces" / "automation" / "two" / "env"))

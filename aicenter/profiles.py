@@ -52,7 +52,7 @@ class Profile:
                 "aicenter_workspace": {
                     "filesystem": filesystem,
                     "network": {
-                        "enabled": automation_env is None,
+                        "enabled": True,
                         "mode": "limited",
                     },
                 }

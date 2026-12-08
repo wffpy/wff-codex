@@ -13,11 +13,11 @@
   not exposed.
 - Added regression coverage for mode allowlisting, persistence, resume policy,
   one-time network approval response shaping, and limited network configuration
-  for interactive chats. All 40 AICenter tests pass.
-- Interactive chats enable the managed proxy in `limited` mode: GET, HEAD, and
-  OPTIONS are allowed. Automation workspaces remain network-disabled until the
-  unattended network approval path is validated. The native Codex policy test
-  could not run because Cargo/Rust is unavailable locally and on the server.
+  for interactive and Automation workspaces. All 40 AICenter tests pass.
+- Interactive chats and Automation workspaces enable the managed proxy in
+  `limited` mode: GET, HEAD, and OPTIONS are allowed. A server smoke test
+  confirmed that Ask mode pauses on a network command and a single acceptance
+  allows the requested GET without saving a persistent rule.
 
 ## 2026-12-08: stop the current chat task
 
