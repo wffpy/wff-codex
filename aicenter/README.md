@@ -50,6 +50,10 @@ service account.
   terminal event confirms that outcome.
 - `GET /api/v1/events/ws`: event stream carrying `streamEpoch` and `eventSeq`.
 
+The composer shows a dashed stop control while a chat is submitting, queued, or
+running. Clicking it interrupts that chat's current turn; the next input can
+still be queued separately with Enter.
+
 The browser at `/` is the online desktop/mobile surface. Local mode belongs to
 `desktop/` and never uploads local history. Projects group chats in the sidebar;
 their chats share a workspace while keeping separate Codex threads. A new chat

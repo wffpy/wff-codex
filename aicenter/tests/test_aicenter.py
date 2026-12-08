@@ -483,6 +483,61 @@ class RegistryTests(unittest.TestCase):
             self.assertTrue(Path(thread["workspace"]).is_dir())
             self.assertTrue((Path(thread["workspace"]) / ".aicenter-tmp").is_dir())
 
+    def test_queued_command_stop_wins_dispatch_claim(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            registry = Registry(root / "registry.db")
+            thread = registry.create_thread(str(root / "workspaces" / "chat"), "code")
+            command = registry.create_command({"text": "long task", "thread_id": thread["id"]})
+            stopped = registry.request_command_stop(command["id"], thread["id"])
+            self.assertEqual(stopped["status"], "cancelled")
+            self.assertTrue(stopped["cancel_requested"])
+            self.assertFalse(registry.claim_command_dispatch(command["id"]))
+
+    def test_running_command_interrupt_is_bound_to_expected_turn(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            registry = Registry(root / "registry.db")
+            thread = registry.create_thread(str(root / "workspaces" / "chat"), "code")
+            registry.update_thread(thread["id"], codex_thread_id="native-thread", status="running")
+            command = registry.create_command({"text": "long task", "thread_id": thread["id"], "status": "submitted"})
+            registry.update_command(command["id"], native_turn_id="native-turn")
+            supervisor = Supervisor(registry, root, "unused")
+            requests = []
+
+            class ActiveRuntime:
+                def healthy(self): return True
+                def request(self, method, params, timeout=120):
+                    requests.append((method, params))
+                    if method == "thread/turns/list":
+                        return {"data": [{"id": "native-turn", "status": "inProgress"}]}
+                    if method == "turn/interrupt": return {}
+                    raise AssertionError(method)
+
+            supervisor.runtime = ActiveRuntime()
+            result = supervisor.interrupt(thread["id"], {"command_id": command["id"], "expected_turn_id": "native-turn"})
+            self.assertEqual(result["status"], "stopping")
+            self.assertEqual([method for method, _ in requests], ["thread/turns/list", "turn/interrupt"])
+            self.assertEqual(requests[-1][1], {"threadId": "native-thread", "turnId": "native-turn"})
+            self.assertTrue(registry.get_command(command["id"])["cancel_requested"])
+
+    def test_stop_rejects_stale_expected_turn(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            registry = Registry(root / "registry.db")
+            thread = registry.create_thread(str(root / "workspaces" / "chat"), "code")
+            registry.update_thread(thread["id"], codex_thread_id="native-thread", status="running")
+            supervisor = Supervisor(registry, root, "unused")
+
+            class ActiveRuntime:
+                def healthy(self): return True
+                def request(self, method, params, timeout=120):
+                    return {"data": [{"id": "newer-turn", "status": "inProgress"}]}
+
+            supervisor.runtime = ActiveRuntime()
+            with self.assertRaises(ConflictError):
+                supervisor.interrupt(thread["id"], {"expected_turn_id": "stale-turn"})
+
     def test_failed_resume_emits_persisted_command_status(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

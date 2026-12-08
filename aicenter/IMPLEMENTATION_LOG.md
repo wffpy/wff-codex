@@ -11,6 +11,9 @@
   share atomic Registry transitions to avoid sending a cancelled input.
 - Native active turn identity is included when opening a running chat, so stop
   remains available after refresh and chat switching.
+- Regression coverage verifies queued cancellation wins the dispatch claim,
+  running interruption is bound to its expected native turn, and a stale turn
+  id cannot interrupt a newer turn.
 
 ## 2026-12-08: manual approval options
 

@@ -416,19 +416,21 @@ function ingestEvent(event) {
     showRuntimeNote(`停止结果未确认：${message.error}`);
   }
   if (method === 'turn/started') state.activeTurnId = params.turn?.id || null;
-  if (method === 'turn/completed') {
-    if (state.activeTurnId === params.turn?.id) {
+  if (['turn/completed','turn/failed','turn/aborted','turn/interrupted'].includes(method)) {
+    const turn = params.turn;
+    if (state.activeTurnId === turn?.id) {
       state.activeTurnId = null;
       state.stopRequested.delete(state.selected);
       if(state.thread)state.thread.status='idle';
     }
-    if(params.turn?.status==='interrupted') {
-      const id='interrupted-'+params.turn.id;
-      state.items.set(id,{id,type:'turnInterrupted',text:'本轮任务已停止',_time:(params.turn.completedAt||Date.now()/1000)*1000});
+    if(turn?.status==='interrupted'||method==='turn/interrupted'||method==='turn/aborted') {
+      const id='interrupted-'+(turn?.id||params.turnId||Date.now());
+      state.items.set(id,{id,type:'turnInterrupted',text:'本轮任务已停止',_time:((turn?.completedAt||Date.now()/1000))*1000});
     }
-    if (params.turn?.status === 'failed') {
-      const error = params.turn.error?.message || '模型调用失败';
-      state.items.set('error-' + params.turn.id, {id:'error-' + params.turn.id, type:'turnError', text:error, _time:(params.turn.completedAt || Date.now()/1000)*1000});
+    if (method==='turn/failed'||turn?.status === 'failed') {
+      const error = turn?.error?.message || '模型调用失败';
+      const id='error-'+(turn?.id||params.turnId||Date.now());
+      state.items.set(id, {id, type:'turnError', text:error, _time:((turn?.completedAt || Date.now()/1000))*1000});
     }
     loadSidebar();
   }
