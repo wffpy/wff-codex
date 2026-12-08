@@ -51,7 +51,10 @@ class Profile:
             "permissions": {
                 "aicenter_workspace": {
                     "filesystem": filesystem,
-                    "network": {"enabled": False},
+                    "network": {
+                        "enabled": automation_env is None,
+                        "mode": "limited",
+                    },
                 }
             },
             "shell_environment_policy": {

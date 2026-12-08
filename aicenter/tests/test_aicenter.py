@@ -577,14 +577,17 @@ class RegistryTests(unittest.TestCase):
             self.assertEqual(filesystem[str(cwd.resolve())], "write")
             self.assertEqual(config["shell_environment_policy"]["inherit"], "core")
             self.assertIn("DEEPSEEK_API_KEY", config["shell_environment_policy"]["exclude"])
-            self.assertFalse(config["permissions"]["aicenter_workspace"]["network"]["enabled"])
+            self.assertTrue(config["permissions"]["aicenter_workspace"]["network"]["enabled"])
+            self.assertEqual(config["permissions"]["aicenter_workspace"]["network"]["mode"], "limited")
             approve = profile.thread_params(str(cwd), root, approval_mode="approve")
             self.assertEqual(approve["approvalPolicy"], "on-request")
             self.assertEqual(approve["approvalsReviewer"], "auto_review")
-            self.assertFalse(approve["config"]["permissions"]["aicenter_workspace"]["network"]["enabled"])
+            self.assertTrue(approve["config"]["permissions"]["aicenter_workspace"]["network"]["enabled"])
             full = profile.thread_params(str(cwd), root, approval_mode="full")
             self.assertEqual(full["approvalPolicy"], "never")
             self.assertEqual(full["approvalsReviewer"], "user")
+            self.assertTrue(full["config"]["permissions"]["aicenter_workspace"]["network"]["enabled"])
+            self.assertEqual(full["config"]["permissions"]["aicenter_workspace"]["network"]["mode"], "limited")
             self.assertEqual(full["config"]["permissions"]["aicenter_workspace"]["filesystem"][str(cwd.resolve())], "write")
             with self.assertRaises(ValueError):
                 profile.thread_params(str(cwd), root, approval_mode="custom")
@@ -596,7 +599,8 @@ class RegistryTests(unittest.TestCase):
             automation_fs = profile.permission_config(str(automation_work), root, str(automation_env))["permissions"]["aicenter_workspace"]["filesystem"]
             self.assertEqual(automation_fs[str(automation_work.resolve())], "write")
             self.assertEqual(automation_fs[str(automation_env.resolve())], "write")
-            self.assertFalse(profile.permission_config(str(automation_work), root, str(automation_env))["permissions"]["aicenter_workspace"]["network"]["enabled"])
+            automation_network = profile.permission_config(str(automation_work), root, str(automation_env))["permissions"]["aicenter_workspace"]["network"]
+            self.assertFalse(automation_network["enabled"])
             self.assertNotIn(str(root / "workspaces" / "automation" / "two"), automation_fs)
             with self.assertRaises(ValueError):
                 profile.permission_config(str(automation_work), root, str(root / "workspaces" / "automation" / "two" / "env"))
@@ -751,15 +755,20 @@ class RegistryTests(unittest.TestCase):
             worker.start()
             try:
                 connection = http.client.HTTPConnection("127.0.0.1", server.server_port)
+                def response_status():
+                    response = connection.getresponse()
+                    response.read()
+                    return response.status
+
                 connection.request("OPTIONS", "/api/v1/projects", headers={"Origin": "http://other.test"})
-                self.assertEqual(connection.getresponse().status, 403)
+                self.assertEqual(response_status(), 403)
                 connection.request("POST", "/api/v1/projects", body='{"title":"Injected"}', headers={"Origin": "http://other.test", "Content-Type": "application/json"})
-                self.assertEqual(connection.getresponse().status, 403)
+                self.assertEqual(response_status(), 403)
                 self.assertEqual(registry.list_projects(), [])
                 connection.request("GET", "/api/v1/events/ws", headers={"Origin": "http://other.test", "Upgrade": "websocket", "Sec-WebSocket-Key": "dGVzdA=="})
-                self.assertEqual(connection.getresponse().status, 403)
+                self.assertEqual(response_status(), 403)
                 connection.request("POST", "/api/v1/projects", body='{"title":"Allowed"}', headers={"Origin": f"http://127.0.0.1:{server.server_port}", "Content-Type": "application/json"})
-                self.assertEqual(connection.getresponse().status, 201)
+                self.assertEqual(response_status(), 201)
                 self.assertEqual(len(registry.list_projects()), 1)
                 connection.close()
             finally:

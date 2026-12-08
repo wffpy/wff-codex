@@ -86,10 +86,10 @@ The client cannot override the permission configuration.
 Chats store an `approval_mode` (`ask`, `approve`, or `full`) with each submitted
 command. `ask` uses the user reviewer, `approve` uses Codex `auto_review`, and
 `full` disables command approval prompts while retaining the selected profile's
-workspace boundary. Existing chats migrate to `ask`. Outbound networking is
-still disabled in the current AICenter permission profile; the approval mode
-selector does not grant network access until the managed network approval flow
-has been validated end to end.
+workspace boundary. Existing chats migrate to `ask`. Interactive chats enable
+the Codex managed proxy in `limited` mode, which permits HTTP GET, HEAD, and
+OPTIONS methods. Automation workspaces still have networking disabled pending
+validation of the unattended network approval path.
 
 The current Gateway does not implement user login. Keep it bound to loopback
 and use an authenticated SSH tunnel or an authenticated reverse proxy for

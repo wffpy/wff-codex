@@ -12,11 +12,12 @@
   one-time `accept` decision in Ask mode; session and persistent decisions are
   not exposed.
 - Added regression coverage for mode allowlisting, persistence, resume policy,
-  and one-time network approval response shaping. All 40 AICenter tests pass.
-- Network egress remains disabled in AICenter profiles. Enabling it requires
-  validation that the bundled Codex managed proxy blocks each unapproved host
-  until the user or auto-review responds. That native policy test could not run
-  because Cargo/Rust is unavailable on the local machine and server.
+  one-time network approval response shaping, and limited network configuration
+  for interactive chats. All 40 AICenter tests pass.
+- Interactive chats enable the managed proxy in `limited` mode: GET, HEAD, and
+  OPTIONS are allowed. Automation workspaces remain network-disabled until the
+  unattended network approval path is validated. The native Codex policy test
+  could not run because Cargo/Rust is unavailable locally and on the server.
 
 ## 2026-12-08: stop the current chat task
 

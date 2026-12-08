@@ -168,15 +168,19 @@ class Gateway:
 
         class Handler(BaseHTTPRequestHandler):
             server_version = "AICenter/" + __version__
+            protocol_version = "HTTP/1.1"
 
             def log_message(self, fmt: str, *args: Any) -> None:
                 print("gateway:", fmt % args)
 
-            def _json(self, status: int, data: Any) -> None:
+            def _json(self, status: int, data: Any, close: bool = False) -> None:
                 encoded = json.dumps(data, ensure_ascii=True).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(encoded)))
+                if close:
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
                 self.end_headers()
                 self.wfile.write(encoded)
 
@@ -354,7 +358,7 @@ class Gateway:
 
             def do_POST(self) -> None:
                 if not self.path.startswith("/api/v1/webhooks/") and not self._same_origin():
-                    self._json(403, {"error": "cross-origin request denied"})
+                    self._json(403, {"error": "cross-origin request denied"}, close=True)
                     return
                 try:
                     if self.path.startswith("/api/v1/webhooks/"):
