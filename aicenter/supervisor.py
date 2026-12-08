@@ -122,13 +122,19 @@ class Supervisor:
             profile = get_profile(command["profile"])
             lock = self._thread_locks.setdefault(command["thread_id"], threading.Lock())
             with lock:
+                if self.registry.get_command(command_id)["status"] == "cancelled":
+                    return self.registry.get_command(command_id)
                 thread = self._ensure_thread(command, profile)
                 if command["mode"] != "steer":
                     while self.registry.get_thread(thread["id"])["status"] == "running":
+                        if self.registry.get_command(command_id)["status"] == "cancelled":
+                            return self.registry.get_command(command_id)
                         time.sleep(0.25)
                 with self._slots:
                     self._submit_native_turn(command, thread, profile, command_id)
         except Exception as exc:
+            if self.registry.get_command(command_id)["status"] == "cancelled":
+                return self.registry.get_command(command_id)
             attempted = self.registry.get_command(command_id)["status"] == "dispatching"
             status = "unknown" if (attempted and not isinstance(exc, AppServerRpcError)) or isinstance(exc, AppServerTimeout) else "failed"
             failed_command = self.registry.update_command(command_id, status=status, error=str(exc))
@@ -144,7 +150,8 @@ class Supervisor:
         native_thread_id = thread.get("codex_thread_id")
         if not native_thread_id:
             raise AppServerError("thread mapping is unavailable")
-        self.registry.update_command(command_id, status="dispatching", thread_id=thread["id"], attempts=command["attempts"] + 1)
+        if not self.registry.claim_command_dispatch(command_id):
+            return
         self.registry.update_thread(thread["id"], status="running")
         if command["mode"] == "steer":
             params = {"threadId": native_thread_id, "expectedTurnId": command["expected_turn_id"], "input": [{"type": "text", "text": command["text"]}], "clientUserMessageId": command["id"]}
@@ -157,6 +164,46 @@ class Supervisor:
             native_turn_id = response.get("turn", {}).get("id") or response.get("turnId")
         self.registry.update_command(command_id, status="submitted", native_turn_id=native_turn_id)
         self._emit(thread["id"], "command/submitted", {"command": self.registry.get_command(command_id), "native": response})
+        if native_turn_id and self.registry.get_command(command_id).get("cancel_requested"):
+            try:
+                self.runtime.request("turn/interrupt", {"threadId": native_thread_id, "turnId": native_turn_id}, timeout=10)
+            except Exception as exc:
+                self._emit(thread["id"], "command/stopFailed", {"commandId": command_id, "error": str(exc)})
+
+    def active_turn(self, thread: dict[str, Any]) -> dict[str, Any] | None:
+        if not self.runtime or not self.runtime.healthy() or not thread.get("codex_thread_id"):
+            raise AppServerError("native runtime or thread is unavailable")
+        page = self.runtime.request("thread/turns/list", {
+            "threadId": thread["codex_thread_id"], "limit": 20, "sortDirection": "desc",
+        }, timeout=10)
+        return next((turn for turn in page.get("data", []) if turn.get("status") == "inProgress"), None)
+
+    def interrupt(self, thread_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        thread = self.registry.get_thread(thread_id)
+        if not thread:
+            raise ValueError("thread not found")
+        command_id = payload.get("command_id")
+        expected = payload.get("expected_turn_id")
+        command = self.registry.get_command(command_id) if command_id else None
+        if command_id and (not command or command["thread_id"] != thread_id):
+            raise ValueError("command not found in this thread")
+        if command and expected and command.get("native_turn_id") != expected:
+            raise ConflictError("the requested turn does not match this command")
+        if command and command["status"] in {"queued", "reconcile", "dispatching", "cancelled"}:
+            command = self.registry.request_command_stop(command_id, thread_id)
+            self._emit(thread_id, "command/status", {"command": command, "commandId": command_id, "status": command["status"]})
+            if command["status"] in {"cancelled", "dispatching"}:
+                return {"threadId": thread_id, "status": "cancelled" if command["status"] == "cancelled" else "stopping", "command": command}
+        turn = self.active_turn(thread)
+        if not turn:
+            return {"threadId": thread_id, "status": "already_finished"}
+        if (expected and turn["id"] != expected) or (command and turn["id"] != command.get("native_turn_id")):
+            raise ConflictError("the active turn has changed; reload before stopping")
+        if command:
+            self.registry.request_command_stop(command_id, thread_id)
+        self.registry.audit("thread", thread_id, "interrupt_requested", {"nativeTurnId": turn["id"]})
+        self.runtime.request("turn/interrupt", {"threadId": thread["codex_thread_id"], "turnId": turn["id"]}, timeout=10)
+        return {"threadId": thread_id, "turnId": turn["id"], "status": "stopping"}
 
     def _ensure_thread(self, command: dict[str, Any], profile: Any) -> dict[str, Any]:
         if command.get("thread_id"):

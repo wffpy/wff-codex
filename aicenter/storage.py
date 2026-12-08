@@ -218,6 +218,9 @@ class Registry:
                 self.db.execute("ALTER TABLE threads ADD COLUMN automation_id TEXT")
             if "automation_run_id" not in columns:
                 self.db.execute("ALTER TABLE threads ADD COLUMN automation_run_id TEXT")
+            command_columns = {row[1] for row in self.db.execute("PRAGMA table_info(commands)").fetchall()}
+            if "cancel_requested" not in command_columns:
+                self.db.execute("ALTER TABLE commands ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0")
             automation_columns = {row[1] for row in self.db.execute("PRAGMA table_info(automations)").fetchall()}
             for name, sql_type in (("trigger_kind", "TEXT NOT NULL DEFAULT 'schedule'"), ("event_source", "TEXT"),
                                    ("event_pattern", "TEXT"), ("event_filter", "TEXT"),
@@ -562,6 +565,26 @@ class Registry:
         self._execute(f"UPDATE commands SET {clause} WHERE id=?", tuple(changes.values()) + (command_id,))
         self.audit("command", command_id, "updated", changes)
         return self.get_command(command_id)
+
+    def claim_command_dispatch(self, command_id: str) -> bool:
+        with self._lock, self.db:
+            result = self.db.execute(
+                "UPDATE commands SET status='dispatching',attempts=attempts+1,updated_at=? WHERE id=? AND status IN ('queued','reconcile') AND cancel_requested=0",
+                (now(), command_id),
+            )
+            return result.rowcount == 1
+
+    def request_command_stop(self, command_id: str, thread_id: str) -> dict[str, Any]:
+        with self._lock, self.db:
+            row = self.db.execute("SELECT * FROM commands WHERE id=? AND thread_id=?", (command_id, thread_id)).fetchone()
+            if not row:
+                raise ValueError("command not found in this thread")
+            if row["status"] in {"queued", "reconcile", "dispatching", "submitted"}:
+                status = "cancelled" if row["status"] in {"queued", "reconcile"} else row["status"]
+                self.db.execute("UPDATE commands SET cancel_requested=1,status=?,updated_at=? WHERE id=?", (status, now(), command_id))
+        command = self.get_command(command_id)
+        self.audit("command", command_id, "stop_requested", {"status": command["status"]})
+        return command  # type: ignore[return-value]
 
     def queue(self, limit: int = 100) -> list[dict[str, Any]]:
         return [dict(row) for row in self.db.execute("SELECT * FROM commands WHERE status IN ('queued','reconcile') ORDER BY created_at LIMIT ?", (limit,)).fetchall()]

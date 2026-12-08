@@ -308,6 +308,9 @@ class Gateway:
                     if gateway.supervisor.runtime and thread.get("codex_thread_id"):
                         try:
                             result["native"] = gateway.supervisor.runtime.request("thread/read", {"threadId": thread["codex_thread_id"], "includeTurns": False})
+                            if result["native"].get("thread", {}).get("status", {}).get("type") == "active":
+                                turn = gateway.supervisor.active_turn(thread)
+                                result["activeTurnId"] = turn["id"] if turn else None
                         except Exception as exc:
                             result["nativeError"] = str(exc)
                     self._json(200, result)
@@ -414,6 +417,10 @@ class Gateway:
                     if self.path.startswith("/api/v1/threads/") and self.path.endswith("/cancel"):
                         thread_id = self.path.split("/")[4]
                         self._json(200, gateway.supervisor.cancel_parent(thread_id))
+                        return
+                    if self.path.startswith("/api/v1/threads/") and self.path.endswith("/interrupt"):
+                        thread_id = self.path.split("/")[4]
+                        self._json(202, gateway.supervisor.interrupt(thread_id, body))
                         return
                     if self.path.startswith("/api/v1/requests/") and self.path.endswith(("/resolve", "/response")):
                         pending_id = self.path.split("/")[4]

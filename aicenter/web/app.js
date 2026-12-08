@@ -24,6 +24,9 @@ const state = {
   epoch: 1,
   lastSeq: 0,
   activeTurnId: null,
+  submission: null,
+  viewGeneration: 0,
+  stopRequested: new Set(),
   ws: null,
   runtime: false,
   search: '',
@@ -263,12 +266,93 @@ function setTitle() {
   $('profile').disabled = !!state.thread;
   $('profile-boundary').textContent = PROFILE_BOUNDARIES[$('profile').value];
   $('steer').disabled = !state.runtime || !state.activeTurnId;
-  $('send').disabled = !state.runtime;
+  updateSendButton();
+}
+
+function pendingCommand() {
+  return [...state.commands].reverse().find(command=>['queued','dispatching'].includes(command.status));
+}
+
+function currentSubmission() {
+  return state.submission?.generation === state.viewGeneration ? state.submission : null;
+}
+
+function hasCurrentWork() {
+  return !!(state.activeTurnId || state.thread?.status === 'running' || pendingCommand() || currentSubmission());
+}
+
+function updateSendButton() {
+  const button=$('send');
+  const running=hasCurrentWork();
+  const stopping=state.stopRequested.has(state.selected)||!!currentSubmission()?.stopRequested;
+  const label=running?(stopping?'正在停止…':'停止本次任务'):'发送';
+  button.classList.toggle('is-running',running);
+  button.classList.toggle('is-stopping',running&&stopping);
+  button.title=label;
+  button.setAttribute('aria-label',label);
+  button.disabled=!state.runtime || (running&&stopping);
+  if(button.dataset.mode !== (running?'stop':'send')) {
+    button.dataset.mode=running?'stop':'send';
+    button.replaceChildren(running?Object.assign(document.createElement('span'),{className:'stop-square'}):icon('arrow-up'));
+    refreshIcons();
+  }
+}
+
+async function stopCurrentTask() {
+  const submission=currentSubmission();
+  if(submission){submission.stopRequested=true;updateSendButton();return;}
+  const threadId=state.selected;
+  if(!threadId||state.stopRequested.has(threadId))return;
+  const turnId=state.activeTurnId;
+  const command=turnId?state.commands.find(value=>value.native_turn_id===turnId):pendingCommand();
+  const payload={};
+  if(turnId)payload.expected_turn_id=turnId;
+  if(command)payload.command_id=command.id;
+  state.stopRequested.add(threadId);
+  updateSendButton();
+  try {
+    const result=await jsonPost(`/threads/${encodeURIComponent(threadId)}/interrupt`,payload);
+    if(state.selected!==threadId)return;
+    if(result.command)updateCommand(result.command);
+    if(result.status==='cancelled') {
+      state.stopRequested.delete(threadId);
+      renderTimeline();updateSendButton();
+    } else if(result.status==='already_finished') {
+      state.stopRequested.delete(threadId);
+      await openThread(threadId,false);
+    } else {
+      // Native completion normally arrives over WebSocket. Re-read the state
+      // as a fallback when the browser missed the terminal notification.
+      setTimeout(()=>refreshStoppedTask(threadId),1000);
+    }
+  } catch(error) {
+    state.stopRequested.delete(threadId);
+    if(state.selected===threadId){showRuntimeNote(`停止结果未确认：${error.message}`);updateSendButton();}
+  }
+}
+
+async function refreshStoppedTask(threadId) {
+  if(state.selected!==threadId||!state.stopRequested.has(threadId))return;
+  try {
+    const detail=await api(`/threads/${encodeURIComponent(threadId)}?includeEvents=0`);
+    if(state.selected!==threadId)return;
+    const nativeStatus=detail.native?.thread?.status?.type;
+    if(nativeStatus==='idle') {
+      state.stopRequested.delete(threadId);
+      await openThread(threadId,false);
+      return;
+    }
+    state.activeTurnId=detail.activeTurnId||state.activeTurnId;
+  } catch(error) {showRuntimeNote(`停止结果未确认：${error.message}`);}
+  // Allow another stop attempt if the native turn has not confirmed termination.
+  state.stopRequested.delete(threadId);
+  updateSendButton();
 }
 
 function openDraft(projectId = null, visit = true) {
   setAutomationVisible(false);
   rememberScroll();
+  state.viewGeneration++;
   state.selected = null;
   state.thread = null;
   state.draftProject = projectId;
@@ -317,7 +401,7 @@ function updateCommand(command) {
   if (index < 0) {state.commands.push(command); return;}
   const previous = state.commands[index];
   if (previous.updated_at && command.updated_at && previous.updated_at > command.updated_at) return;
-  if (['failed','unknown','abandoned','submitted'].includes(previous.status) && ['queued','dispatching'].includes(command.status)) return;
+  if (['failed','unknown','abandoned','submitted','cancelled'].includes(previous.status) && ['queued','dispatching'].includes(command.status)) return;
   state.commands[index] = {...previous, ...command};
 }
 
@@ -327,9 +411,21 @@ function ingestEvent(event) {
   const method = message.method || event.kind;
   if (event.kind === 'command/submitted' && message.command) updateCommand(message.command);
   if (event.kind === 'command/status') updateCommand(message.command || {id:message.commandId,status:message.status,error:message.error});
+  if (event.kind === 'command/stopFailed') {
+    state.stopRequested.delete(state.selected);
+    showRuntimeNote(`停止结果未确认：${message.error}`);
+  }
   if (method === 'turn/started') state.activeTurnId = params.turn?.id || null;
   if (method === 'turn/completed') {
-    if (state.activeTurnId === params.turn?.id) state.activeTurnId = null;
+    if (state.activeTurnId === params.turn?.id) {
+      state.activeTurnId = null;
+      state.stopRequested.delete(state.selected);
+      if(state.thread)state.thread.status='idle';
+    }
+    if(params.turn?.status==='interrupted') {
+      const id='interrupted-'+params.turn.id;
+      state.items.set(id,{id,type:'turnInterrupted',text:'本轮任务已停止',_time:(params.turn.completedAt||Date.now()/1000)*1000});
+    }
     if (params.turn?.status === 'failed') {
       const error = params.turn.error?.message || '模型调用失败';
       state.items.set('error-' + params.turn.id, {id:'error-' + params.turn.id, type:'turnError', text:error, _time:(params.turn.completedAt || Date.now()/1000)*1000});
@@ -356,6 +452,7 @@ function ingestEvent(event) {
 
 async function openThread(threadId, visit = true) {
   setAutomationVisible(false);
+  state.viewGeneration++;
   if (state.selected !== threadId) rememberScroll();
   state.selected = threadId;
   localStorage.setItem('aicenter.thread', threadId);
@@ -379,6 +476,10 @@ async function openThread(threadId, visit = true) {
     state.commands = detail.commands || [];
     state.lastSeq = detail.eventHead || 0;
     state.epoch = detail.streamEpoch || 1;
+    state.activeTurnId = detail.activeTurnId || null;
+    if(detail.native?.thread?.status?.type==='idle') {
+      state.thread.status='idle';state.stopRequested.delete(threadId);
+    }
     if (detail.thread.codex_thread_id) {
       try {
         const history = await api(`/threads/${encodeURIComponent(threadId)}/history?kind=items&limit=100`);
@@ -553,9 +654,10 @@ function renderItem(item) {
     row.classList.add('user');
     const bubble=document.createElement('div'); bubble.className='user-bubble'; bubble.textContent=textInput(item); row.append(bubble);
     const command=item.command;
-    if (command && ['queued','dispatching','unknown','abandoned','failed'].includes(command.status)) {
+    if (command && ['queued','dispatching','unknown','abandoned','failed','cancelled'].includes(command.status)) {
       const meta=document.createElement('div'); meta.className='message-meta'; meta.textContent=command.status==='unknown'?'提交结果未确认':command.status==='abandoned'?'已放弃（不表示原生执行已停止）':command.status==='failed'?'提交失败':command.status==='queued'?'已排队':'正在提交';
       row.append(meta);
+      if(command.status==='cancelled')meta.textContent='已取消，未开始执行';
       if (command.status==='unknown') row.append(makeUnknownActions(command));
     }
   } else if (item.type === 'agentMessage') {
@@ -589,6 +691,8 @@ function renderItem(item) {
       const open=makeButton('打开',()=>openPreview(item.id)); open.className='preview-link';
       preview.append(name,origin,open); row.append(preview);
     }
+  } else if (item.type === 'turnInterrupted') {
+    row.className+=' message-meta';row.textContent=item.text;
   } else if (item.type === 'turnError') {
     row.className+=' error-text'; row.textContent=item.text;
   } else {
@@ -783,6 +887,7 @@ function applySearch() {
 
 async function submitCommand(mode='start') {
   if(!state.runtime)return;
+  if(currentSubmission())return;
   const text=$('message-input').value.trim();
   if(!text)return;
   if(mode==='steer'&&!state.activeTurnId)return;
@@ -790,21 +895,33 @@ async function submitCommand(mode='start') {
   if(state.selected)payload.thread_id=state.selected;
   else if(state.draftProject)payload.project_id=state.draftProject;
   if(mode==='steer')payload.expected_turn_id=state.activeTurnId;
+  const generation=state.viewGeneration;
+  const submission={id:payload.id,generation};
+  state.submission=submission;
   $('message-input').value='';
   state.commands.push({id:payload.id,text,status:'queued',created_at:Date.now()/1000});
   renderTimeline();
+  updateSendButton();
   try {
     const command=await jsonPost('/commands',payload);
+    if(generation!==state.viewGeneration){await loadSidebar();return;}
     updateCommand(command);
     if(!state.selected&&command.thread_id){state.selected=command.thread_id;localStorage.setItem('aicenter.thread',state.selected);saveVisit(state.selected);}
     await loadSidebar();
     subscribeCurrent();
     renderTimeline();
   } catch(error) {
+    if(generation!==state.viewGeneration)return;
     showRuntimeNote(error.message);
     const command=state.commands.find(value=>value.id===payload.id);
     if(command)command.status='failed';
     renderTimeline();
+  } finally {
+    if(state.submission===submission)state.submission=null;
+    if(submission.stopRequested&&generation===state.viewGeneration&&state.selected&&hasCurrentWork()) {
+      stopCurrentTask();
+    }
+    updateSendButton();
   }
 }
 
@@ -943,6 +1060,9 @@ function bindUI() {
   $('search-input').addEventListener('input',event=>{state.search=event.target.value;applySearch();});
   $('profile').addEventListener('change',()=>{localStorage.setItem('aicenter.profile',$('profile').value);setTitle();});
   $('composer').addEventListener('submit',event=>{event.preventDefault();submitCommand();});
+  $('send').addEventListener('click',event=>{
+    if(hasCurrentWork()){event.preventDefault();stopCurrentTask();}
+  });
   $('steer').addEventListener('click',()=>submitCommand('steer'));
   $('message-input').addEventListener('keydown',event=>{if(event.key==='Enter'&&!event.shiftKey&&!event.isComposing){event.preventDefault();$('composer').requestSubmit();}});
   $('conversation').addEventListener('scroll',()=>{rememberScroll();updateScrollToBottom();});

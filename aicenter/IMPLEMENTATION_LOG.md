@@ -1,5 +1,17 @@
 # AICenter Implementation Log
 
+## 2026-12-08: stop the current chat task
+
+- The composer shows a dashed circle and stop square while submitting, queued,
+  or running. Stop intent during the HTTP submission is applied once the
+  Command is accepted. Completed/idle tasks return to the send arrow.
+- Added a thread-specific interrupt endpoint with optional turn/Command identity
+  checks. Native execution uses `turn/interrupt`; confirmation comes from the
+  native terminal notification. Queued Command cancellation and dispatch claim
+  share atomic Registry transitions to avoid sending a cancelled input.
+- Native active turn identity is included when opening a running chat, so stop
+  remains available after refresh and chat switching.
+
 ## 2026-12-08: manual approval options
 
 - Ordinary native command prompts now expose one-time manual acceptance when

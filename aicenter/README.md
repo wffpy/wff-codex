@@ -42,6 +42,12 @@ service account.
   rule is submitted. Native cancel-only prompts receive `cancel` on rejection.
 - `POST /api/v1/remote/operations` and `/approve`: registered-host operations.
 - `POST /api/v1/threads/{id}/children`, `/cancel`: P5 parent/child lifecycle.
+- `POST /api/v1/threads/{id}/interrupt`: stop only this chat's current turn,
+  optionally bound to `expected_turn_id` and `command_id`. Queued Commands are
+  cancelled atomically before native submission; commands already being sent
+  persist a stop request and interrupt when their native turn ID becomes known.
+  An interrupt acknowledgement does not mean execution has stopped; the native
+  terminal event confirms that outcome.
 - `GET /api/v1/events/ws`: event stream carrying `streamEpoch` and `eventSeq`.
 
 The browser at `/` is the online desktop/mobile surface. Local mode belongs to
@@ -50,6 +56,9 @@ their chats share a workspace while keeping separate Codex threads. A new chat
 is a browser-only draft until its first message. The first command supplies a
 default chat title and freezes its profile. Enter sends; Shift+Enter inserts a
 newline. Refresh and chat switching read the native item history before replay.
+While a message is queued or running, the send arrow becomes a dashed circle
+with a stop square. Clicking stops that task; the button waits for native
+completion before returning to send mode. Enter can still queue the next input.
 Native `commandExecution` items expose `aggregatedOutput` on the pinned Codex
 version, so the web card shows that combined output rather than inventing
 separate stdout and stderr streams.

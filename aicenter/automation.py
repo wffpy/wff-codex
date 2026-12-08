@@ -345,6 +345,9 @@ class AutomationManager:
             command = self.registry.get_command(run["command_id"])
             if command is None:
                 continue
+            if command["status"] == "cancelled":
+                self._set_run_status(run, "interrupted", result={"reason": "cancelled before native turn submission"})
+                continue
             if command["status"] in {"failed", "unknown", "abandoned"}:
                 status = "failed" if command["status"] == "failed" else "unknown"
                 self._set_run_status(run, status, error=command.get("error"))
