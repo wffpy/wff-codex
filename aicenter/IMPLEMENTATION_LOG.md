@@ -6,6 +6,10 @@
   migration defaulting existing rows to `ask`. Commands freeze the selected
   mode, and `thread/start`, `thread/resume`, and `turn/start` receive its
   server-owned approval policy and reviewer.
+- Added an immediate per-thread approval-mode endpoint so composer selections
+  survive refresh and chat switching. Existing in-flight turns keep their
+  original mode; the saved selection applies on the next turn. New browser
+  chats default to `approve` to avoid routine user prompts.
 - Added composer choices for Ask for approval, Approve for me, and Full access
   within the existing workspace boundary. Full access asks for confirmation.
 - Network approval cards show the requested host and can submit only the

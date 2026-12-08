@@ -83,10 +83,12 @@ read-only; `ops` adds registered remote operations. A managed native permission
 profile denies other workspaces, Codex state, and unrestricted tool egress.
 The client cannot override the permission configuration.
 
-Chats store an `approval_mode` (`ask`, `approve`, or `full`) with each submitted
-command. `ask` uses the user reviewer, `approve` uses Codex `auto_review`, and
-`full` disables command approval prompts while retaining the selected profile's
-workspace boundary. Existing chats migrate to `ask`. Interactive chats enable
+Chats store an `approval_mode` (`ask`, `approve`, or `full`) per thread as soon
+as the composer selection changes; it applies to the next turn. New browser
+chats default to `approve`, while existing threads keep their saved mode.
+`ask` uses the user reviewer, `approve` uses Codex `auto_review`, and `full`
+disables command approval prompts while retaining the selected profile's
+workspace boundary. Interactive chats enable
 the Codex managed proxy in `limited` mode, which permits HTTP GET, HEAD, and
 OPTIONS methods. Automation runs use the user reviewer by default and may pause
 for approval at a new destination. A user can approve the specific pending
