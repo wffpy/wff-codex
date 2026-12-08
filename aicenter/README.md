@@ -36,9 +36,10 @@ service account.
 - `GET /api/v1/automation-runs/{id}`: inspect a persisted run.
 - `GET /api/v1/requests`, `POST /api/v1/requests/{id}/response`: native approval
   and input requests. The list includes resolution status but omits answer
-  contents. Ordinary command requests cannot be accepted from the web UI
-  because their approval may expand sandbox access; a workspace-bound managed
-  `humanCommand` checkpoint can be accepted for that request only.
+  contents. Native command requests with a workspace-bound cwd may be manually
+  accepted once when Codex offers `accept`. This may execute outside the
+  sandbox; the card explains that scope. No session or persistent approval
+  rule is submitted. Native cancel-only prompts receive `cancel` on rejection.
 - `POST /api/v1/remote/operations` and `/approve`: registered-host operations.
 - `POST /api/v1/threads/{id}/children`, `/cancel`: P5 parent/child lifecycle.
 - `GET /api/v1/events/ws`: event stream carrying `streamEpoch` and `eventSeq`.

@@ -1,5 +1,15 @@
 # AICenter Implementation Log
 
+## 2026-12-08: manual approval options
+
+- Ordinary native command prompts now expose one-time manual acceptance when
+  Codex offers `accept`, cwd is within the thread workspace, and no additional
+  permission/network expansion is requested. The UI explains possible execution
+  outside the sandbox and never submits session or persistent approval rules.
+- Rejection follows native available decisions, including cancel-only prompts.
+- Replayed requests reuse their runtime/native request identity; native resolved
+  notifications update pending records and refresh browser request lists.
+
 This control plane is implemented outside `codex-rs`; the Codex core tree has
 no source changes. The protocol manifest pins revision
 `3ce8141ab3590a1afb0e5845e2e1e90647f36910` and the v2 App Server handshake.

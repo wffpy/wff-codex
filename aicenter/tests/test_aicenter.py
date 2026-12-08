@@ -588,7 +588,7 @@ class RegistryTests(unittest.TestCase):
             self.assertEqual(registry.claim_pending(request["id"], {"decision": "accept"}, "runtime-one")["status"], "submitted")
             self.assertIsNone(registry.claim_pending(request["id"], {"decision": "decline"}, "runtime-one"))
             ordinary = {**request, "params": {**request["params"], "kind": "command"}}
-            self.assertFalse(can_accept(ordinary, thread))
+            self.assertTrue(can_accept(ordinary, thread))
             outside = {**request, "params": {"cwd": str(Path(temp).parent), "command": "pwd"}}
             with self.assertRaises(PermissionError):
                 response_for(outside, thread, "accept")

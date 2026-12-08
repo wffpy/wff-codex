@@ -601,8 +601,13 @@ class Registry:
             ).fetchone()[0]
 
     def create_pending(self, thread_id: str | None, runtime_id: str, native_id: str, method: str, params: Any) -> dict[str, Any]:
-        pending_id = str(uuid.uuid4())
-        self._execute("INSERT INTO pending_requests(id,thread_id,runtime_id,native_id,method,params,status,created_at) VALUES(?,?,?,?,?,?,?,?)", (pending_id, thread_id, runtime_id, native_id, method, json.dumps(params), "pending", now()))
+        with self._lock, self.db:
+            existing = self.db.execute("SELECT id FROM pending_requests WHERE runtime_id=? AND native_id=? ORDER BY created_at LIMIT 1",
+                                       (runtime_id, native_id)).fetchone()
+            if existing:
+                return self.pending(existing["id"])  # type: ignore[return-value]
+            pending_id = str(uuid.uuid4())
+            self.db.execute("INSERT INTO pending_requests(id,thread_id,runtime_id,native_id,method,params,status,created_at) VALUES(?,?,?,?,?,?,?,?)", (pending_id, thread_id, runtime_id, native_id, method, json.dumps(params), "pending", now()))
         return self.pending(pending_id)  # type: ignore[return-value]
 
     def pending(self, pending_id: str) -> dict[str, Any] | None:
@@ -641,7 +646,7 @@ class Registry:
 
     def resolve_pending_native(self, runtime_id: str, native_id: str) -> None:
         self._execute(
-            "UPDATE pending_requests SET status='resolved',resolved_at=? WHERE runtime_id=? AND native_id=? AND status='submitted'",
+            "UPDATE pending_requests SET status='resolved',resolved_at=? WHERE runtime_id=? AND native_id=? AND status IN ('pending','submitted')",
             (now(), runtime_id, native_id),
         )
 

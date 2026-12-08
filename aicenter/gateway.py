@@ -24,6 +24,7 @@ from .remote import RemoteManager
 from .preview import item_target
 from .requests import can_accept
 from .requests import response_for
+from .requests import rejection_action
 from .storage import Registry
 from .supervisor import ConflictError, Supervisor
 from .webhooks import MAX_BODY, WebhookVerifier
@@ -119,6 +120,7 @@ def request_view(item: dict[str, Any], thread: dict[str, Any] | None) -> dict[st
     action = decision.get("decision") or decision.get("action") or ("answer" if "answers" in decision else None)
     return {**{key: value for key, value in item.items() if key != "decision"},
             "decisionAction": action,
+            "rejectionAction": rejection_action(item),
             "canAccept": item["status"] == "pending" and can_accept(item, thread)}
 
 

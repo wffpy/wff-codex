@@ -656,13 +656,20 @@ function renderApprovals() {
         }
         actions.append(makeButton('提交回答',()=>answerRequest(request,fields),true));
       } else {
-        if(request.canAccept)actions.append(makeButton('接受本次',()=>decideRequest(request,'accept'),true));
+        if(request.canAccept) {
+          actions.append(makeButton('同意本次',()=>decideRequest(request,'accept'),true));
+          if(request.method==='item/commandExecution/requestApproval'&&request.params?.kind!=='humanCommand') {
+            const note=document.createElement('p');note.className='message-meta';
+            note.textContent='仅同意本次命令，可能在沙箱外执行；不会保存为后续命令的批准规则。';panel.append(note);
+          }
+        }
         else {const note=document.createElement('p');note.className='message-meta';note.textContent='当前请求不在网页可授予范围内，请调整服务端配置。';panel.append(note);}
-        actions.append(makeButton('拒绝',()=>decideRequest(request,'decline')));
+        const rejection=request.rejectionAction === undefined ? 'decline' : request.rejectionAction;
+        if(rejection)actions.append(makeButton(rejection==='cancel'?'拒绝并停止本轮':'拒绝',()=>decideRequest(request,rejection)));
       }
     } else {
       const status=document.createElement('p');
-      const decision = {accept:'接受',decline:'拒绝',answer:'回答'}[request.decisionAction] || '决定';
+      const decision = {accept:'同意',decline:'拒绝',cancel:'拒绝并停止本轮',answer:'回答'}[request.decisionAction] || '决定';
       status.textContent = request.status === 'submitted' ? `${decision}已提交，等待原生确认` :
         request.status === 'resolved' ? `${decision}已由原生确认` :
         request.status === 'expired' ? '请求已过期' : '决定未能送达';

@@ -328,6 +328,7 @@ class Supervisor:
         method = message.get("method", "")
         if method == "serverRequest/resolved" and self.runtime:
             self.registry.resolve_pending_native(self.runtime.runtime_id, str(params.get("requestId")))
+            self.broadcast({"kind": "request/changed"})
         if thread_id and method in {"turn/started", "turn/started"}:
             self.registry.update_thread(thread_id, status="running")
         elif thread_id and method in {"turn/completed", "turn/failed", "turn/aborted", "turn/interrupted"}:
