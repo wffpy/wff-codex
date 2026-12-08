@@ -1,5 +1,23 @@
 # AICenter Implementation Log
 
+## 2026-12-08: per-chat approval modes and network approval UI
+
+- Added persistent `approval_mode` fields to threads and commands, with a
+  migration defaulting existing rows to `ask`. Commands freeze the selected
+  mode, and `thread/start`, `thread/resume`, and `turn/start` receive its
+  server-owned approval policy and reviewer.
+- Added composer choices for Ask for approval, Approve for me, and Full access
+  within the existing workspace boundary. Full access asks for confirmation.
+- Network approval cards show the requested host and can submit only the
+  one-time `accept` decision in Ask mode; session and persistent decisions are
+  not exposed.
+- Added regression coverage for mode allowlisting, persistence, resume policy,
+  and one-time network approval response shaping. All 40 AICenter tests pass.
+- Network egress remains disabled in AICenter profiles. Enabling it requires
+  validation that the bundled Codex managed proxy blocks each unapproved host
+  until the user or auto-review responds. That native policy test could not run
+  because Cargo/Rust is unavailable on the local machine and server.
+
 ## 2026-12-08: stop the current chat task
 
 - The composer shows a dashed circle and stop square while submitting, queued,

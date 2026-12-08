@@ -20,13 +20,21 @@ def can_accept(pending: dict[str, Any], thread: dict[str, Any] | None) -> bool:
     params = pending["params"]
     if method == "item/commandExecution/requestApproval":
         decisions = params.get("availableDecisions")
+        network_context = params.get("networkApprovalContext")
+        if network_context is not None:
+            return (
+                thread.get("approval_mode", "ask") == "ask"
+                and isinstance(network_context.get("host"), str)
+                and bool(network_context["host"].strip())
+                and decisions is not None
+                and "accept" in decisions
+            )
         return (
             thread["profile"] != "survey"
             and params.get("kind", "command") in {"command", "humanCommand", "writeStdin"}
             and (decisions is None or "accept" in decisions)
             and _inside_workspace(params.get("cwd"), thread["workspace"])
             and not params.get("additionalPermissions")
-            and not params.get("networkApprovalContext")
         )
     if method == "item/fileChange/requestApproval":
         return thread["profile"] != "survey" and _inside_workspace(params.get("grantRoot"), thread["workspace"])

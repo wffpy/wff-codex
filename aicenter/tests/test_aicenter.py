@@ -569,12 +569,25 @@ class RegistryTests(unittest.TestCase):
             profile = get_profile("code")
             params = profile.thread_params(str(cwd), root)
             self.assertEqual(params["permissions"], "aicenter_workspace")
+            self.assertEqual(params["approvalPolicy"], "on-request")
+            self.assertEqual(params["approvalsReviewer"], "user")
             config = params["config"]
             filesystem = config["permissions"]["aicenter_workspace"]["filesystem"]
             self.assertEqual(filesystem[str(root.resolve() / "workspaces")], "deny")
             self.assertEqual(filesystem[str(cwd.resolve())], "write")
             self.assertEqual(config["shell_environment_policy"]["inherit"], "core")
             self.assertIn("DEEPSEEK_API_KEY", config["shell_environment_policy"]["exclude"])
+            self.assertFalse(config["permissions"]["aicenter_workspace"]["network"]["enabled"])
+            approve = profile.thread_params(str(cwd), root, approval_mode="approve")
+            self.assertEqual(approve["approvalPolicy"], "on-request")
+            self.assertEqual(approve["approvalsReviewer"], "auto_review")
+            self.assertFalse(approve["config"]["permissions"]["aicenter_workspace"]["network"]["enabled"])
+            full = profile.thread_params(str(cwd), root, approval_mode="full")
+            self.assertEqual(full["approvalPolicy"], "never")
+            self.assertEqual(full["approvalsReviewer"], "user")
+            self.assertEqual(full["config"]["permissions"]["aicenter_workspace"]["filesystem"][str(cwd.resolve())], "write")
+            with self.assertRaises(ValueError):
+                profile.thread_params(str(cwd), root, approval_mode="custom")
             self.assertEqual(get_profile("survey").permission_config(str(cwd), root)["permissions"]["aicenter_workspace"]["filesystem"][str(cwd.resolve())], "read")
             automation_work = root / "workspaces" / "automation" / "one" / "work"
             automation_env = root / "workspaces" / "automation" / "one" / "env"
@@ -583,6 +596,7 @@ class RegistryTests(unittest.TestCase):
             automation_fs = profile.permission_config(str(automation_work), root, str(automation_env))["permissions"]["aicenter_workspace"]["filesystem"]
             self.assertEqual(automation_fs[str(automation_work.resolve())], "write")
             self.assertEqual(automation_fs[str(automation_env.resolve())], "write")
+            self.assertFalse(profile.permission_config(str(automation_work), root, str(automation_env))["permissions"]["aicenter_workspace"]["network"]["enabled"])
             self.assertNotIn(str(root / "workspaces" / "automation" / "two"), automation_fs)
             with self.assertRaises(ValueError):
                 profile.permission_config(str(automation_work), root, str(root / "workspaces" / "automation" / "two" / "env"))
@@ -650,6 +664,70 @@ class RegistryTests(unittest.TestCase):
             registry.expire_old_pending("runtime-two")
             self.assertEqual(registry.pending(request["id"])["status"], "expired")
             self.assertEqual(registry.request_list()[0]["status"], "expired")
+
+    def test_network_request_requires_ask_mode_and_one_time_accept(self):
+        with tempfile.TemporaryDirectory() as temp:
+            registry = Registry(Path(temp) / "registry.db")
+            thread = registry.create_thread(str(Path(temp) / "chat"), "code", approval_mode="ask")
+            pending = registry.create_pending(thread["id"], "runtime-one", "9", "item/commandExecution/requestApproval", {
+                "kind": "command", "networkApprovalContext": {"host": "example.org", "protocol": "httpsConnect"},
+                "availableDecisions": ["accept", "decline"],
+            })
+            self.assertTrue(can_accept(pending, thread))
+            self.assertEqual(response_for(pending, thread, "accept"), {"decision": "accept"})
+            self.assertFalse(can_accept(pending, {**thread, "approval_mode": "approve"}))
+            self.assertFalse(can_accept(pending, {**thread, "approval_mode": "full"}))
+            with self.assertRaises(PermissionError):
+                response_for(pending, {**thread, "approval_mode": "approve"}, "accept")
+            session_only = {**pending, "params": {**pending["params"], "availableDecisions": ["acceptForSession", "decline"]}}
+            self.assertFalse(can_accept(session_only, thread))
+
+    def test_submit_persists_allowlisted_approval_mode(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            registry = Registry(root / "registry.db")
+            thread = registry.create_thread(str(root / "workspaces" / "chats" / "mode"), "code")
+            supervisor = Supervisor(registry, root, "unused")
+            supervisor._dispatch_async = lambda _command_id: None
+            command = supervisor.submit({"id": "mode-command", "text": "Search the web", "thread_id": thread["id"], "approval_mode": "approve"})
+            self.assertEqual(command["approval_mode"], "approve")
+            self.assertEqual(registry.get_thread(thread["id"])["approval_mode"], "approve")
+            with self.assertRaises(ValueError):
+                supervisor.submit({"text": "bad mode", "thread_id": thread["id"], "approval_mode": "custom"})
+            with self.assertRaises(ConflictError):
+                supervisor.submit({"id": "mode-command", "text": "Search the web", "thread_id": thread["id"], "approval_mode": "ask"})
+
+    def test_approval_mode_is_persisted_and_used_when_resuming(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            registry = Registry(root / "registry.db")
+            workspace = root / "workspaces" / "chats" / "mode-test"
+            workspace.mkdir(parents=True)
+            thread = registry.create_thread(str(workspace), "code", approval_mode="ask")
+            registry.update_thread(thread["id"], codex_thread_id="native-thread")
+            command = registry.create_command({"text": "search", "thread_id": thread["id"], "profile": "code", "approval_mode": "approve"})
+            supervisor = Supervisor(registry, root, "unused")
+            supervisor._dispatch_async = lambda _command_id: None
+
+            class RecordingRuntime:
+                def __init__(self): self.requests = []
+                def request(self, method, params, timeout=None):
+                    self.requests.append((method, params))
+                    if method == "thread/resume":
+                        return {"cwd": str(workspace), "activePermissionProfile": {"id": "aicenter_workspace"}, "thread": {"status": {"type": "idle"}}}
+                    if method == "turn/start":
+                        return {"turn": {"id": "turn-1"}}
+                    raise AssertionError(method)
+
+            runtime = RecordingRuntime()
+            supervisor.runtime = runtime
+            result = supervisor.dispatch(command["id"])
+            self.assertEqual(result["status"], "submitted")
+            resume = next(params for method, params in runtime.requests if method == "thread/resume")
+            turn = next(params for method, params in runtime.requests if method == "turn/start")
+            self.assertEqual(resume["approvalsReviewer"], "auto_review")
+            self.assertEqual(resume["approvalPolicy"], "on-request")
+            self.assertEqual(turn["approvalsReviewer"], "auto_review")
 
     def test_request_projection_omits_secret_answers(self):
         with tempfile.TemporaryDirectory() as temp:

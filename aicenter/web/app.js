@@ -8,6 +8,11 @@ const PROFILE_BOUNDARIES = {
   ops: '当前目录与已登记主机',
   survey: '只读调查',
 };
+const APPROVAL_BOUNDARIES = {
+  ask: '请求逐项审批',
+  approve: '由 auto-review 审查请求',
+  full: '不询问；仍限当前工作区',
+};
 
 const state = {
   selected: localStorage.getItem('aicenter.thread') || null,
@@ -265,6 +270,8 @@ function setTitle() {
   $('profile').value = state.thread?.profile || localStorage.getItem('aicenter.profile') || 'code';
   $('profile').disabled = !!state.thread;
   $('profile-boundary').textContent = PROFILE_BOUNDARIES[$('profile').value];
+  $('approval-mode').value = state.thread?.approval_mode || localStorage.getItem('aicenter.approvalMode') || 'ask';
+  $('approval-boundary').textContent = APPROVAL_BOUNDARIES[$('approval-mode').value];
   $('steer').disabled = !state.runtime || !state.activeTurnId;
   updateSendButton();
 }
@@ -738,7 +745,7 @@ function requestDetails(request) {
     ['原因',params.reason],['授权目录',params.grantRoot],
     ['权限',params.permissions?JSON.stringify(params.permissions):null],
     ['额外权限',params.additionalPermissions?JSON.stringify(params.additionalPermissions):null],
-    ['网络范围',params.networkApprovalContext?JSON.stringify(params.networkApprovalContext):null],
+    ['网络目标',params.networkApprovalContext?.host],
     ['请求',params.message],
   ];
 }
@@ -763,8 +770,11 @@ function renderApprovals() {
         actions.append(makeButton('提交回答',()=>answerRequest(request,fields),true));
       } else {
         if(request.canAccept) {
-          actions.append(makeButton('同意本次',()=>decideRequest(request,'accept'),true));
-          if(request.method==='item/commandExecution/requestApproval'&&request.params?.kind!=='humanCommand') {
+          actions.append(makeButton(request.params?.networkApprovalContext?'允许本次网络访问':'同意本次',()=>decideRequest(request,'accept'),true));
+          if(request.params?.networkApprovalContext) {
+            const note=document.createElement('p');note.className='message-meta';
+            note.textContent=`仅允许本次访问 ${request.params.networkApprovalContext.host}；不会保存为后续请求的规则。`;panel.append(note);
+          } else if(request.method==='item/commandExecution/requestApproval'&&request.params?.kind!=='humanCommand') {
             const note=document.createElement('p');note.className='message-meta';
             note.textContent='仅同意本次命令，可能在沙箱外执行；不会保存为后续命令的批准规则。';panel.append(note);
           }
@@ -893,7 +903,7 @@ async function submitCommand(mode='start') {
   const text=$('message-input').value.trim();
   if(!text)return;
   if(mode==='steer'&&!state.activeTurnId)return;
-  const payload={id:crypto.randomUUID(),text,profile:$('profile').value,source:'web',mode};
+  const payload={id:crypto.randomUUID(),text,profile:$('profile').value,approval_mode:$('approval-mode').value,source:'web',mode};
   if(state.selected)payload.thread_id=state.selected;
   else if(state.draftProject)payload.project_id=state.draftProject;
   if(mode==='steer')payload.expected_turn_id=state.activeTurnId;
@@ -1061,6 +1071,13 @@ function bindUI() {
   $('close-search').addEventListener('click',()=>{$('search-bar').hidden=true;$('search-input').value='';state.search='';applySearch();});
   $('search-input').addEventListener('input',event=>{state.search=event.target.value;applySearch();});
   $('profile').addEventListener('change',()=>{localStorage.setItem('aicenter.profile',$('profile').value);setTitle();});
+  $('approval-mode').addEventListener('change',event=>{
+    if(event.target.value==='full'&&!window.confirm('Full access 将不再询问命令审批，但仍受当前 chat 工作区和运行时网络策略限制。继续？')) {
+      event.target.value=state.thread?.approval_mode||localStorage.getItem('aicenter.approvalMode')||'ask';
+    }
+    localStorage.setItem('aicenter.approvalMode',event.target.value);
+    $('approval-boundary').textContent=APPROVAL_BOUNDARIES[event.target.value];
+  });
   $('composer').addEventListener('submit',event=>{event.preventDefault();submitCommand();});
   $('send').addEventListener('click',event=>{
     if(hasCurrentWork()){event.preventDefault();stopCurrentTask();}

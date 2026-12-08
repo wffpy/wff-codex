@@ -9,6 +9,16 @@ from pathlib import Path
 from typing import Any
 
 
+APPROVAL_MODES = {"ask", "approve", "full"}
+
+
+def get_approval_mode(name: str | None) -> str:
+    mode = name or "ask"
+    if mode not in APPROVAL_MODES:
+        raise ValueError(f"approval_mode must be one of: {', '.join(sorted(APPROVAL_MODES))}")
+    return mode
+
+
 @dataclass(frozen=True)
 class Profile:
     name: str
@@ -19,7 +29,8 @@ class Profile:
     model: str | None = None
     remote_mcp: bool = False
 
-    def permission_config(self, cwd: str, root: Path, automation_env: str | None = None) -> dict[str, Any]:
+    def permission_config(self, cwd: str, root: Path, automation_env: str | None = None, approval_mode: str = "ask") -> dict[str, Any]:
+        get_approval_mode(approval_mode)
         root = root.resolve()
         workspace = Path(cwd).resolve()
         if not workspace.is_relative_to((root / "workspaces").resolve()):
@@ -50,27 +61,29 @@ class Profile:
             },
         }
 
-    def thread_params(self, cwd: str, root: Path, automation_env: str | None = None) -> dict[str, Any]:
+    def thread_params(self, cwd: str, root: Path, automation_env: str | None = None, approval_mode: str = "ask") -> dict[str, Any]:
+        approval_mode = get_approval_mode(approval_mode)
         params: dict[str, Any] = {
             "cwd": cwd,
             "permissions": "aicenter_workspace",
-            "config": self.permission_config(cwd, root, automation_env),
-            "approvalPolicy": self.approval_policy,
-            "approvalsReviewer": self.approvals_reviewer,
+            "config": self.permission_config(cwd, root, automation_env, approval_mode),
+            "approvalPolicy": "never" if approval_mode == "full" else "on-request",
+            "approvalsReviewer": "auto_review" if approval_mode == "approve" else "user",
             "ephemeral": False,
         }
         if self.model:
             params["model"] = self.model
         return params
 
-    def turn_params(self, thread_id: str, text: str, cwd: str) -> dict[str, Any]:
+    def turn_params(self, thread_id: str, text: str, cwd: str, approval_mode: str = "ask") -> dict[str, Any]:
+        approval_mode = get_approval_mode(approval_mode)
         params: dict[str, Any] = {
             "threadId": thread_id,
             "input": [{"type": "text", "text": text}],
             "cwd": cwd,
             "permissions": "aicenter_workspace",
-            "approvalPolicy": self.approval_policy,
-            "approvalsReviewer": self.approvals_reviewer,
+            "approvalPolicy": "never" if approval_mode == "full" else "on-request",
+            "approvalsReviewer": "auto_review" if approval_mode == "approve" else "user",
         }
         if self.model:
             params["model"] = self.model

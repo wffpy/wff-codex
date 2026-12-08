@@ -37,6 +37,7 @@ class Registry:
                     runtime_group TEXT NOT NULL,
                     codex_thread_id TEXT,
                     profile TEXT NOT NULL,
+                    approval_mode TEXT NOT NULL DEFAULT 'ask',
                     status TEXT NOT NULL,
                     mode TEXT NOT NULL DEFAULT 'online',
                     project_id TEXT,
@@ -51,6 +52,7 @@ class Registry:
                     text TEXT NOT NULL,
                     thread_id TEXT,
                     profile TEXT NOT NULL,
+                    approval_mode TEXT NOT NULL DEFAULT 'ask',
                     mode TEXT NOT NULL,
                     expected_turn_id TEXT,
                     related_command_id TEXT,
@@ -218,9 +220,13 @@ class Registry:
                 self.db.execute("ALTER TABLE threads ADD COLUMN automation_id TEXT")
             if "automation_run_id" not in columns:
                 self.db.execute("ALTER TABLE threads ADD COLUMN automation_run_id TEXT")
+            if "approval_mode" not in columns:
+                self.db.execute("ALTER TABLE threads ADD COLUMN approval_mode TEXT NOT NULL DEFAULT 'ask'")
             command_columns = {row[1] for row in self.db.execute("PRAGMA table_info(commands)").fetchall()}
             if "cancel_requested" not in command_columns:
                 self.db.execute("ALTER TABLE commands ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0")
+            if "approval_mode" not in command_columns:
+                self.db.execute("ALTER TABLE commands ADD COLUMN approval_mode TEXT NOT NULL DEFAULT 'ask'")
             automation_columns = {row[1] for row in self.db.execute("PRAGMA table_info(automations)").fetchall()}
             for name, sql_type in (("trigger_kind", "TEXT NOT NULL DEFAULT 'schedule'"), ("event_source", "TEXT"),
                                    ("event_pattern", "TEXT"), ("event_filter", "TEXT"),
@@ -262,12 +268,12 @@ class Registry:
             (entity_type, entity_id, action, json.dumps(payload, ensure_ascii=True), now()),
         )
 
-    def create_thread(self, workspace: str, profile: str, runtime_group: str = "default", mode: str = "online", parent_thread_id: str | None = None, thread_id: str | None = None, title: str = "New chat", project_id: str | None = None, automation_id: str | None = None, automation_run_id: str | None = None) -> dict[str, Any]:
+    def create_thread(self, workspace: str, profile: str, runtime_group: str = "default", mode: str = "online", parent_thread_id: str | None = None, thread_id: str | None = None, title: str = "New chat", project_id: str | None = None, automation_id: str | None = None, automation_run_id: str | None = None, approval_mode: str = "ask") -> dict[str, Any]:
         thread_id = thread_id or str(uuid.uuid4())
         timestamp = now()
         self._execute(
-            "INSERT INTO threads(id,title,workspace,runtime_group,profile,status,mode,project_id,parent_thread_id,automation_id,automation_run_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (thread_id, title, workspace, runtime_group, profile, "created", mode, project_id, parent_thread_id, automation_id, automation_run_id, timestamp, timestamp),
+            "INSERT INTO threads(id,title,workspace,runtime_group,profile,approval_mode,status,mode,project_id,parent_thread_id,automation_id,automation_run_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (thread_id, title, workspace, runtime_group, profile, approval_mode, "created", mode, project_id, parent_thread_id, automation_id, automation_run_id, timestamp, timestamp),
         )
         self.audit("thread", thread_id, "created", {"workspace": workspace, "profile": profile})
         return self.get_thread(thread_id)  # type: ignore[return-value]
@@ -523,7 +529,7 @@ class Registry:
                 run["definition"].get("event", {}).get("number") == pull_number]
 
     def update_thread(self, thread_id: str, **fields: Any) -> dict[str, Any] | None:
-        allowed = {"title", "codex_thread_id", "status", "profile", "mode", "workspace", "project_id", "parent_thread_id"}
+        allowed = {"title", "codex_thread_id", "status", "profile", "approval_mode", "mode", "workspace", "project_id", "parent_thread_id"}
         changes = {key: value for key, value in fields.items() if key in allowed}
         if not changes:
             return self.get_thread(thread_id)
@@ -537,13 +543,13 @@ class Registry:
         values = {
             "id": data.get("id") or str(uuid.uuid4()), "actor": data.get("actor", "single-user"),
             "source": data.get("source", "web"), "text": data["text"], "thread_id": data.get("thread_id"),
-            "profile": data.get("profile", "code"), "mode": data.get("mode", "start"),
+            "profile": data.get("profile", "code"), "approval_mode": data.get("approval_mode", "ask"), "mode": data.get("mode", "start"),
             "expected_turn_id": data.get("expected_turn_id"), "related_command_id": data.get("related_command_id"),
             "related_voice_id": data.get("related_voice_id"), "status": data.get("status", "queued"),
             "created_at": timestamp, "updated_at": timestamp,
         }
         self._execute(
-            "INSERT INTO commands(id,actor,source,text,thread_id,profile,mode,expected_turn_id,related_command_id,related_voice_id,status,created_at,updated_at) VALUES(:id,:actor,:source,:text,:thread_id,:profile,:mode,:expected_turn_id,:related_command_id,:related_voice_id,:status,:created_at,:updated_at)", values,
+            "INSERT INTO commands(id,actor,source,text,thread_id,profile,approval_mode,mode,expected_turn_id,related_command_id,related_voice_id,status,created_at,updated_at) VALUES(:id,:actor,:source,:text,:thread_id,:profile,:approval_mode,:mode,:expected_turn_id,:related_command_id,:related_voice_id,:status,:created_at,:updated_at)", values,
         )
         self.audit("command", values["id"], "created", values)
         return self.get_command(values["id"])  # type: ignore[return-value]
