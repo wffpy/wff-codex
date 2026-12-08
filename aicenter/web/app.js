@@ -3,16 +3,17 @@ const API = '/api/v1';
 const SIDEBAR_WIDTH_KEY = 'aicenter.sidebarWidth';
 const SIDEBAR_DEFAULT_WIDTH = 278;
 const SIDEBAR_MIN_WIDTH = 220;
-const PROFILE_BOUNDARIES = {
-  code: '当前目录的代码与命令',
-  ops: '当前目录与已登记主机',
-  survey: '只读调查',
+const PROFILE_DESCRIPTIONS = {
+  code: 'Workspace read/write access and shell commands.',
+  ops: 'Workspace access and registered remote-host operations.',
+  survey: 'Read-only workspace access.',
 };
-const APPROVAL_BOUNDARIES = {
-  ask: '请求逐项审批',
-  approve: 'auto-review 审查后放行',
-  full: '不询问后续轮次；仍限当前工作区',
+const APPROVAL_DESCRIPTIONS = {
+  ask: 'Ask you before actions that need approval.',
+  approve: 'Codex auto-review evaluates requests and approves eligible actions.',
+  full: 'Skip command approval prompts. File access stays within this chat workspace; network policy still applies.',
 };
+const PROFILE_DESCRIPTION = 'Code: workspace read/write and shell commands. Ops: registered remote hosts. Survey: read-only workspace.';
 const APPROVAL_MODE_DEFAULT = 'approve';
 if (localStorage.getItem('aicenter.approvalModeVersion') !== 'auto-review-default-v1') {
   if (localStorage.getItem('aicenter.approvalMode') === 'ask') {
@@ -276,9 +277,11 @@ function setTitle() {
   document.title = `${$('chat-title').textContent} · AICenter`;
   $('profile').value = state.thread?.profile || localStorage.getItem('aicenter.profile') || 'code';
   $('profile').disabled = !!state.thread;
-  $('profile-boundary').textContent = PROFILE_BOUNDARIES[$('profile').value];
+  $('profile').title = PROFILE_DESCRIPTION;
+  $('profile').setAttribute('aria-description', PROFILE_DESCRIPTIONS[$('profile').value]);
   $('approval-mode').value = state.thread?.approval_mode || localStorage.getItem('aicenter.approvalMode') || APPROVAL_MODE_DEFAULT;
-  $('approval-boundary').textContent = APPROVAL_BOUNDARIES[$('approval-mode').value];
+  $('approval-mode').title = APPROVAL_DESCRIPTIONS[$('approval-mode').value];
+  $('approval-mode').setAttribute('aria-description', APPROVAL_DESCRIPTIONS[$('approval-mode').value]);
   $('steer').disabled = !state.runtime || !state.activeTurnId;
   updateSendButton();
 }
@@ -299,7 +302,7 @@ function updateSendButton() {
   const button=$('send');
   const running=hasCurrentWork();
   const stopping=state.stopRequested.has(state.selected)||!!currentSubmission()?.stopRequested;
-  const label=running?(stopping?'正在停止…':'停止本次任务'):'发送';
+  const label=running?(stopping?'Stopping…':'Stop this turn'):'Send';
   button.classList.toggle('is-running',running);
   button.classList.toggle('is-stopping',running&&stopping);
   button.title=label;
@@ -1081,13 +1084,14 @@ function bindUI() {
   $('approval-mode').addEventListener('change',async event=>{
     const threadId=state.thread?.id;
     const previous=state.thread?.approval_mode||localStorage.getItem('aicenter.approvalMode')||APPROVAL_MODE_DEFAULT;
-    if(event.target.value==='full'&&!window.confirm('Full access 将对后续轮次关闭命令审批，但仍受当前 chat 工作区和网络策略限制。继续？')) {
+    if(event.target.value==='full'&&!window.confirm('Full access skips command approval prompts on future turns. File access stays within this chat workspace, and network policy still applies. Continue?')) {
       event.target.value=previous;
       return;
     }
     const approvalMode=event.target.value;
     localStorage.setItem('aicenter.approvalMode',approvalMode);
-    $('approval-boundary').textContent=APPROVAL_BOUNDARIES[approvalMode];
+    event.target.title=APPROVAL_DESCRIPTIONS[approvalMode];
+    event.target.setAttribute('aria-description', APPROVAL_DESCRIPTIONS[approvalMode]);
     if(!threadId)return;
     try {
       const updated=await jsonPost(`/threads/${encodeURIComponent(threadId)}/approval-mode`,{approval_mode:approvalMode});
@@ -1098,7 +1102,8 @@ function bindUI() {
       if(state.thread?.id===threadId)event.target.value=state.thread.approval_mode||previous;
       const saved=state.thread?.approval_mode||previous;
       localStorage.setItem('aicenter.approvalMode',saved);
-      $('approval-boundary').textContent=APPROVAL_BOUNDARIES[saved];
+      event.target.title=APPROVAL_DESCRIPTIONS[saved];
+      event.target.setAttribute('aria-description', APPROVAL_DESCRIPTIONS[saved]);
       showRuntimeNote(error.message);
     }
   });

@@ -56,10 +56,10 @@
         <button id="scroll-to-bottom" class="scroll-to-bottom" type="button" title="回到最新消息" aria-label="回到最新消息" hidden><i data-lucide="arrow-down"></i></button>
       </div>
       <div class="composer-area"><form id="composer" class="composer">
-        <textarea id="message-input" rows="2" placeholder="发送消息" aria-label="发送消息"></textarea>
+        <textarea id="message-input" rows="2" placeholder="Work with Codex" aria-label="Message"></textarea>
         <div class="composer-bottom">
-          <div class="composer-options"><label for="profile">Profile</label><select id="profile" aria-label="Profile"><option value="code">code</option><option value="ops">ops</option><option value="survey">survey</option></select><span id="profile-boundary" class="profile-boundary"></span><label for="approval-mode">审批</label><select id="approval-mode" aria-label="审批模式" title="审批模式"><option value="ask">Ask for approval</option><option value="approve">Approve for me</option><option value="full">Full access（当前工作区）</option></select><span id="approval-boundary" class="profile-boundary"></span></div>
-          <div class="composer-actions"><button id="steer" class="icon-button" type="button" title="插入当前轮" aria-label="插入当前轮" disabled><i data-lucide="corner-up-right"></i></button><button id="send" class="send-button" type="submit" title="发送" aria-label="发送"><i data-lucide="arrow-up"></i></button></div>
+          <div class="composer-options"><label for="profile">Profile</label><select id="profile" aria-label="Profile" title="Code: workspace read/write and shell commands. Ops: registered remote hosts. Survey: read-only workspace."><option value="code">Code</option><option value="ops">Ops</option><option value="survey">Survey</option></select><select id="approval-mode" aria-label="Approval mode" title="Approval mode"><option value="ask">Ask for approval</option><option value="approve">Approve for me</option><option value="full">Full access</option></select></div>
+          <div class="composer-actions"><button id="steer" class="icon-button" type="button" title="Add to active turn" aria-label="Add to active turn" disabled><i data-lucide="corner-up-right"></i></button><button id="send" class="send-button" type="submit" title="Send" aria-label="Send"><i data-lucide="arrow-up"></i></button></div>
         </div>
       </form><div id="runtime-note" class="runtime-note" hidden></div></div>
     </main>

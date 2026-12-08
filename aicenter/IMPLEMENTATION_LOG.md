@@ -1,5 +1,13 @@
 # AICenter Implementation Log
 
+## 2026-12-08: simplify composer permission controls
+
+- Replaced the Chinese inline permission explanations with compact English
+  `Profile` and approval selectors. The selected Profile exposes its scope in
+  an English tooltip; approval choices expose their behavior the same way.
+- Kept Full access confirmation and clarified that it applies to future turns
+  and retains the current chat workspace boundary.
+
 ## 2026-12-08: per-chat approval modes and network approval UI
 
 - Added persistent `approval_mode` fields to threads and commands, with a
