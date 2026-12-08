@@ -89,8 +89,9 @@ command. `ask` uses the user reviewer, `approve` uses Codex `auto_review`, and
 workspace boundary. Existing chats migrate to `ask`. Interactive chats enable
 the Codex managed proxy in `limited` mode, which permits HTTP GET, HEAD, and
 OPTIONS methods. Automation runs use the user reviewer by default and may pause
-for approval at a new destination; selecting an auto-review profile can approve
-eligible requests without a user present.
+for approval at a new destination. A user can approve the specific pending
+request once from the chat or Automation run; Automations do not currently
+expose an auto-review approval mode.
 
 The current Gateway does not implement user login. Keep it bound to loopback
 and use an authenticated SSH tunnel or an authenticated reverse proxy for

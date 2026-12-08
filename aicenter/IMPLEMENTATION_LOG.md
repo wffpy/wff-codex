@@ -17,7 +17,9 @@
 - Interactive chats and Automation workspaces enable the managed proxy in
   `limited` mode: GET, HEAD, and OPTIONS are allowed. A server smoke test
   confirmed that Ask mode pauses on a network command and a single acceptance
-  allows the requested GET without saving a persistent rule.
+  allows the requested GET without saving a persistent rule. Automation runs
+  use Ask by default, pause for approval at an unapproved destination, and do
+  not currently expose auto-review mode.
 
 ## 2026-12-08: stop the current chat task
 
