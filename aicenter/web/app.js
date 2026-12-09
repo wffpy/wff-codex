@@ -690,6 +690,33 @@ function makeUnknownActions(command) {
   return actions;
 }
 
+function workspaceAssetURL(reference) {
+  if (!state.selected || typeof reference !== 'string') return null;
+  const source = reference.trim();
+  if (!source || source.startsWith('//') || /^[a-z][a-z\d+.-]*:/i.test(source)) return null;
+  const workspace = state.thread?.workspace;
+  let path = source.split(/[?#]/, 1)[0];
+  try { path = decodeURIComponent(path); } catch { return null; }
+  path = path.replaceAll('\\', '/');
+  const workspaceRoot = workspace?.replace(/\/$/, '');
+  if (path.startsWith('/') && workspaceRoot && path.startsWith(`${workspaceRoot}/`)) {
+    path = path.slice(workspaceRoot.length + 1);
+  }
+  const segments = [];
+  for (const segment of path.split('/')) {
+    if (!segment || segment === '.') continue;
+    if (segment === '..') {
+      if (!segments.length) return null;
+      segments.pop();
+    } else {
+      segments.push(segment);
+    }
+  }
+  if (!segments.length) return null;
+  const encodedPath = segments.map(encodeURIComponent).join('/');
+  return `/api/v1/threads/${encodeURIComponent(state.selected)}/assets/${encodedPath}`;
+}
+
 async function disposition(id, action, linkedCommandId) {
   try {
     const payload = {action};
@@ -715,11 +742,14 @@ function renderMarkdown(container, text, complete) {
   }
   for (const image of container.querySelectorAll('img[src]')) {
     try {
-      const url = new URL(image.getAttribute('src'), location.href);
+      const source = image.getAttribute('src').trim();
+      const localAsset = workspaceAssetURL(source);
+      const url = new URL(localAsset || source, location.href);
       if (!['http:', 'https:', 'data:'].includes(url.protocol) || (url.protocol === 'data:' && !/^data:image\/(png|jpeg|gif|webp);/i.test(url.href))) {
         image.removeAttribute('src');
         continue;
       }
+      if (localAsset) image.src = localAsset;
       image.loading = 'lazy';
       image.decoding = 'async';
       image.referrerPolicy = 'no-referrer';

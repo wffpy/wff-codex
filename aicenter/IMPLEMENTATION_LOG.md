@@ -1,5 +1,14 @@
 # AICenter Implementation Log
 
+## 2026-12-09: resolve relative Markdown images inside chat workspaces
+
+- Markdown image paths such as `![plot](cosine_plot.png)` now resolve through
+  the selected chat's workspace asset endpoint instead of the web server root.
+- Keep remote HTTP(S) and allowed raster data images working; normalize local
+  path segments and reject paths that escape the workspace.
+- Confirmed the reported PNG exists in its chat workspace and the asset endpoint
+  returns it successfully; the previous root-relative request returned 404.
+
 ## 2026-12-09: match Codex pinned and unread chat indicators in Mac app
 
 - Added a dedicated `Pinned` section at the top of the Mac app sidebar. Pinned
