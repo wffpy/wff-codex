@@ -15,6 +15,7 @@
   <script defer src="/static/app.js"></script>
 </head>
 <body>
+  <dialog id="login-dialog"><form id="login-form"><h2>Sign in</h2><label for="login-username">Username</label><input id="login-username" autocomplete="username" required><label for="login-password">Password</label><input id="login-password" type="password" autocomplete="current-password" required><p id="login-error" class="runtime-note" hidden></p><button type="submit">Sign in</button></form></dialog>
   <div class="app-shell">
     <nav class="rail" aria-label="主页导航">
       <button id="home" class="icon-button rail-home" type="button" title="主页" aria-label="主页"><i data-lucide="house"></i></button>

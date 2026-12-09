@@ -1,5 +1,6 @@
 const $ = id => document.getElementById(id);
 const API = '/api/v1';
+let currentUser = null;
 const SIDEBAR_WIDTH_KEY = 'aicenter.sidebarWidth';
 const SIDEBAR_DEFAULT_WIDTH = 278;
 const SIDEBAR_MIN_WIDTH = 220;
@@ -65,6 +66,27 @@ let draftImages = [];
 let draftFiles = [];
 let taskMode = null;
 let draftPlanMode = false;
+
+async function ensureAuthenticated() {
+  try {
+    const response = await fetch(`${API}/auth/me`, {credentials: 'same-origin'});
+    if (response.ok) { currentUser = (await response.json()).user; return true; }
+  } catch (_) {}
+  const dialog = $('login-dialog');
+  dialog.showModal();
+  return await new Promise(resolve => {
+    $('login-form').addEventListener('submit', async event => {
+      event.preventDefault();
+      $('login-error').hidden = true;
+      try {
+        const response = await fetch(`${API}/auth/login`, {method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json'}, body: JSON.stringify({username:$('login-username').value, password:$('login-password').value})});
+        if (!response.ok) throw new Error('Invalid credentials');
+        currentUser = (await response.json()).user;
+        dialog.close(); resolve(true);
+      } catch (error) { $('login-error').textContent = error.message; $('login-error').hidden = false; }
+    }, {once:true});
+  });
+}
 
 function readImageData(file) {
   return new Promise((resolve, reject) => {
@@ -1727,6 +1749,7 @@ function bindUI() {
 }
 
 async function init() {
+  if (!await ensureAuthenticated()) return;
   bindUI();
   if(localStorage.getItem('aicenter.sidebarCollapsed.v2')==='true')setSidebarVisible(false);
   await checkRuntime();

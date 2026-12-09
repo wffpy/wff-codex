@@ -224,6 +224,30 @@ no source changes. The protocol manifest pins revision
   run await a target repository, webhook configuration, and distinct scoped
   credentials. Jira, Bitbucket, and Azure DevOps adapters are still pending.
 
+## 2026-12-09: Multi-user U0/U1 foundation
+
+- Added local user and session records, password hashing, bearer/Cookie login,
+  logout, and server-side CLI commands to create/list/disable accounts. The
+  first created account can claim existing unowned single-user records.
+- Gateway business REST and WebSocket entry points now require an active
+  session; static Web assets and `/healthz` remain reachable so the browser
+  can show the login dialog. Request bodies cannot choose `user_id`.
+- Added owner columns to threads, commands, projects, and Automations, and
+  owner-filtered thread/project list queries. Model routing remains the current
+  server configuration for this first Web verification phase; Mac is not yet
+  migrated to the new login/session protocol.
+- Verification: Python compilation, browser JavaScript syntax check, CLI
+  creation of an admin and ordinary user, and unauthenticated WebSocket
+  rejection passed. Full owner filtering of every legacy route and per-user
+  App Server process isolation remain U1/U2 work.
+- Server staging created `admin` and `regular` accounts. Direct REST smoke
+  reached the new code after restarting the Gateway: unauthenticated business
+  access returned 401, admin saw the 14 claimed legacy chats, and regular saw
+  zero chats. Fixed the public static page path so unauthenticated browsers
+  receive the login form instead of a JSON 401 response; browser login at
+  `18787` now reaches the authenticated Web shell. Mac remains unchanged until
+  the Web session contract is stable.
+
 ## 2026-12-09: Web and Mac composer Add tools
 
 - Removed the obsolete Attach 如流 item. Added Files and folders, persistent

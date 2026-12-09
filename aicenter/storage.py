@@ -33,6 +33,7 @@ class Registry:
                 """
                 CREATE TABLE IF NOT EXISTS threads (
                     id TEXT PRIMARY KEY,
+                    user_id TEXT,
                     title TEXT NOT NULL,
                     workspace TEXT NOT NULL,
                     runtime_group TEXT NOT NULL,
@@ -50,6 +51,7 @@ class Registry:
                 );
                 CREATE TABLE IF NOT EXISTS commands (
                     id TEXT PRIMARY KEY,
+                    user_id TEXT,
                     actor TEXT NOT NULL,
                     source TEXT NOT NULL,
                     text TEXT NOT NULL,
@@ -135,6 +137,7 @@ class Registry:
                 );
                 CREATE TABLE IF NOT EXISTS projects (
                     id TEXT PRIMARY KEY,
+                    user_id TEXT,
                     title TEXT NOT NULL,
                     workspace TEXT,
                     created_at REAL NOT NULL,
@@ -142,6 +145,7 @@ class Registry:
                 );
                 CREATE TABLE IF NOT EXISTS automations (
                     id TEXT PRIMARY KEY,
+                    user_id TEXT,
                     name TEXT NOT NULL,
                     version INTEGER NOT NULL,
                     enabled INTEGER NOT NULL,
@@ -218,8 +222,31 @@ class Registry:
                     created_at REAL NOT NULL,
                     PRIMARY KEY(repository,pull_number,head_sha,run_id)
                 );
+                CREATE TABLE IF NOT EXISTS users (
+                    id TEXT PRIMARY KEY,
+                    username TEXT NOT NULL UNIQUE,
+                    display_name TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    password_hash TEXT NOT NULL,
+                    quota_bytes INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS sessions (
+                    id TEXT PRIMARY KEY,
+                    token_hash TEXT NOT NULL UNIQUE,
+                    user_id TEXT NOT NULL,
+                    expires_at REAL NOT NULL,
+                    revoked_at REAL,
+                    created_at REAL NOT NULL
+                );
                 """
             )
+            for table in ("threads", "commands", "projects", "automations"):
+                columns = {row[1] for row in self.db.execute(f"PRAGMA table_info({table})").fetchall()}
+                if "user_id" not in columns:
+                    self.db.execute(f"ALTER TABLE {table} ADD COLUMN user_id TEXT")
             columns = {row[1] for row in self.db.execute("PRAGMA table_info(threads)").fetchall()}
             if "project_id" not in columns:
                 self.db.execute("ALTER TABLE threads ADD COLUMN project_id TEXT")
@@ -297,12 +324,12 @@ class Registry:
             (entity_type, entity_id, action, json.dumps(payload, ensure_ascii=True), now()),
         )
 
-    def create_thread(self, workspace: str, profile: str, runtime_group: str = "default", mode: str = "online", parent_thread_id: str | None = None, thread_id: str | None = None, title: str = "New chat", project_id: str | None = None, automation_id: str | None = None, automation_run_id: str | None = None, approval_mode: str = "ask", plan_mode: bool = False) -> dict[str, Any]:
+    def create_thread(self, workspace: str, profile: str, runtime_group: str = "default", mode: str = "online", parent_thread_id: str | None = None, thread_id: str | None = None, title: str = "New chat", project_id: str | None = None, automation_id: str | None = None, automation_run_id: str | None = None, approval_mode: str = "ask", plan_mode: bool = False, user_id: str | None = None) -> dict[str, Any]:
         thread_id = thread_id or str(uuid.uuid4())
         timestamp = now()
         self._execute(
-            "INSERT INTO threads(id,title,workspace,runtime_group,profile,approval_mode,plan_mode,status,mode,project_id,parent_thread_id,automation_id,automation_run_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (thread_id, title, workspace, runtime_group, profile, approval_mode, int(plan_mode), "created", mode, project_id, parent_thread_id, automation_id, automation_run_id, timestamp, timestamp),
+            "INSERT INTO threads(id,user_id,title,workspace,runtime_group,profile,approval_mode,plan_mode,status,mode,project_id,parent_thread_id,automation_id,automation_run_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (thread_id, user_id, title, workspace, runtime_group, profile, approval_mode, int(plan_mode), "created", mode, project_id, parent_thread_id, automation_id, automation_run_id, timestamp, timestamp),
         )
         self.audit("thread", thread_id, "created", {"workspace": workspace, "profile": profile})
         return self.get_thread(thread_id)  # type: ignore[return-value]
@@ -315,31 +342,79 @@ class Registry:
         with self._lock:
             return self._row(self.db.execute("SELECT * FROM threads WHERE codex_thread_id=?", (native_thread_id,)).fetchone())
 
-    def list_threads(self, after: int | None = None, include_archived: bool = False) -> dict[str, Any]:
+    def list_threads(self, after: int | None = None, include_archived: bool = False, user_id: str | None = None) -> dict[str, Any]:
         with self._lock:
             query = "SELECT * FROM threads"
+            params: list[Any] = []
+            if user_id is not None:
+                query += " WHERE user_id=?"
+                params.append(user_id)
             if not include_archived:
-                query += " WHERE archived=0"
-            rows = self.db.execute(query + " ORDER BY updated_at DESC").fetchall()
+                query += " AND archived=0" if user_id is not None else " WHERE archived=0"
+            rows = self.db.execute(query + " ORDER BY updated_at DESC", params).fetchall()
             seq = self.db.execute("SELECT COALESCE(MAX(id),0) FROM events").fetchone()[0]
         return {"data": [dict(row) for row in rows], "registrySeq": seq}
 
-    def create_project(self, title: str, project_id: str | None = None) -> dict[str, Any]:
+    def create_project(self, title: str, project_id: str | None = None, user_id: str | None = None) -> dict[str, Any]:
         project_id = project_id or str(uuid.uuid4())
         workspace = self._project_workspace(project_id)
         workspace.mkdir(parents=True, exist_ok=False)
         timestamp = now()
-        self._execute("INSERT INTO projects(id,title,workspace,created_at,updated_at) VALUES(?,?,?,?,?)", (project_id, title.strip() or "New project", str(workspace), timestamp, timestamp))
+        self._execute("INSERT INTO projects(id,user_id,title,workspace,created_at,updated_at) VALUES(?,?,?,?,?,?)", (project_id, user_id, title.strip() or "New project", str(workspace), timestamp, timestamp))
         return self.get_project(project_id)  # type: ignore[return-value]
 
     def get_project(self, project_id: str) -> dict[str, Any] | None:
         with self._lock:
             return self._row(self.db.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone())
 
-    def list_projects(self) -> list[dict[str, Any]]:
+    def list_projects(self, user_id: str | None = None) -> list[dict[str, Any]]:
         with self._lock:
-            rows = self.db.execute("SELECT * FROM projects ORDER BY updated_at DESC").fetchall()
+            if user_id is None:
+                rows = self.db.execute("SELECT * FROM projects ORDER BY updated_at DESC").fetchall()
+            else:
+                rows = self.db.execute("SELECT * FROM projects WHERE user_id=? ORDER BY updated_at DESC", (user_id,)).fetchall()
         return [dict(row) for row in rows]
+
+    def create_user(self, username: str, display_name: str, role: str, password_hash: str, quota_bytes: int = 0, user_id: str | None = None) -> dict[str, Any]:
+        user_id = user_id or str(uuid.uuid4())
+        timestamp = now()
+        self._execute("INSERT INTO users(id,username,display_name,role,status,password_hash,quota_bytes,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                      (user_id, username, display_name or username, role, "active", password_hash, int(quota_bytes), timestamp, timestamp))
+        return self.get_user(user_id)  # type: ignore[return-value]
+
+    def get_user(self, user_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self.db.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+        return dict(row) if row else None
+
+    def get_user_by_username(self, username: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self.db.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
+        return dict(row) if row else None
+
+    def list_users(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(row) for row in self.db.execute("SELECT id,username,display_name,role,status,quota_bytes,created_at,updated_at FROM users ORDER BY username").fetchall()]
+
+    def create_session(self, session_id: str, token_hash_value: str, user_id: str, expires_at: float) -> dict[str, Any]:
+        timestamp = now()
+        self._execute("INSERT INTO sessions(id,token_hash,user_id,expires_at,created_at) VALUES(?,?,?,?,?)", (session_id, token_hash_value, user_id, expires_at, timestamp))
+        return {"id": session_id, "user_id": user_id, "expires_at": expires_at}
+
+    def get_session(self, token_hash_value: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self.db.execute("SELECT * FROM sessions WHERE token_hash=? AND revoked_at IS NULL", (token_hash_value,)).fetchone()
+        return dict(row) if row and row["expires_at"] > now() else None
+
+    def revoke_session(self, token_hash_value: str) -> None:
+        self._execute("UPDATE sessions SET revoked_at=? WHERE token_hash=?", (now(), token_hash_value))
+
+    def claim_unowned(self, user_id: str) -> None:
+        with self._lock, self.db:
+            for table in ("threads", "commands", "projects", "automations"):
+                self.db.execute(f"UPDATE {table} SET user_id=? WHERE user_id IS NULL", (user_id,))
+            self.db.execute("INSERT INTO audit(entity_type,entity_id,action,payload,created_at) VALUES(?,?,?,?,?)",
+                            ("user", user_id, "claimed_unowned_data", "{}", now()))
 
     def update_project(self, project_id: str, title: str) -> dict[str, Any] | None:
         title = title.strip()
@@ -639,7 +714,7 @@ class Registry:
     def create_command(self, data: dict[str, Any]) -> dict[str, Any]:
         timestamp = now()
         values = {
-            "id": data.get("id") or str(uuid.uuid4()), "actor": data.get("actor", "single-user"),
+            "id": data.get("id") or str(uuid.uuid4()), "user_id": data.get("user_id"), "actor": data.get("actor", "single-user"),
             "source": data.get("source", "web"), "text": data["text"],
             "input_images": json.dumps(data.get("input_images", []), ensure_ascii=True),
             "input_files": json.dumps(data.get("input_files", []), ensure_ascii=True),
@@ -651,7 +726,7 @@ class Registry:
             "created_at": timestamp, "updated_at": timestamp,
         }
         self._execute(
-            "INSERT INTO commands(id,actor,source,text,input_images,input_files,plan_mode,task_mode,thread_id,profile,approval_mode,mode,expected_turn_id,related_command_id,related_voice_id,status,created_at,updated_at) VALUES(:id,:actor,:source,:text,:input_images,:input_files,:plan_mode,:task_mode,:thread_id,:profile,:approval_mode,:mode,:expected_turn_id,:related_command_id,:related_voice_id,:status,:created_at,:updated_at)", values,
+            "INSERT INTO commands(id,user_id,actor,source,text,input_images,input_files,plan_mode,task_mode,thread_id,profile,approval_mode,mode,expected_turn_id,related_command_id,related_voice_id,status,created_at,updated_at) VALUES(:id,:user_id,:actor,:source,:text,:input_images,:input_files,:plan_mode,:task_mode,:thread_id,:profile,:approval_mode,:mode,:expected_turn_id,:related_command_id,:related_voice_id,:status,:created_at,:updated_at)", values,
         )
         self.audit("command", values["id"], "created", values)
         return self.get_command(values["id"])  # type: ignore[return-value]

@@ -230,7 +230,7 @@ class Supervisor:
             workspace = project["workspace"] if project else str(self.root / "workspaces" / "chats" / thread_id)
             Path(workspace).mkdir(parents=True, exist_ok=True)
             title = text[:48].replace("\n", " ").strip() or ("图片消息" if images else "附件消息")
-            self.registry.create_thread(workspace, profile.name, thread_id=thread_id, title=title, project_id=project_id, approval_mode=approval_mode, plan_mode=plan_mode)
+            self.registry.create_thread(workspace, profile.name, thread_id=thread_id, title=title, project_id=project_id, approval_mode=approval_mode, plan_mode=plan_mode, user_id=payload.get("user_id"))
             self.broadcast({"kind": "registry/changed"})
         else:
             project_id = payload.get("project_id")
@@ -253,7 +253,8 @@ class Supervisor:
                                                     "plan_mode": plan_mode, "task_mode": task_mode,
                                                     "actor": "automation" if internal else "single-user",
                                                     "source": "automation" if internal else payload.get("source", "web"),
-                                                    "profile": profile.name, "approval_mode": approval_mode, "thread_id": thread_id})
+                                                    "profile": profile.name, "approval_mode": approval_mode, "thread_id": thread_id,
+                                                    "user_id": payload.get("user_id")})
         except Exception:
             for image in input_images:
                 try:

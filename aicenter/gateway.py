@@ -10,6 +10,7 @@ import os
 import socket
 import threading
 import time
+import uuid
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -29,6 +30,7 @@ from .requests import rejection_action
 from .storage import Registry
 from .supervisor import ConflictError, Supervisor
 from .webhooks import MAX_BODY, WebhookVerifier
+from .auth import new_token, public_user, token_hash, session_expiry, verify_password
 
 MAX_JSON_BODY = 2 * 1024 * 1024
 MAX_COMMAND_BODY = 48 * 1024 * 1024
@@ -153,6 +155,24 @@ class Gateway:
         self.events = EventHub()
         self.supervisor.broadcast = self.events.broadcast
 
+    def authenticate(self, handler: BaseHTTPRequestHandler) -> dict[str, Any] | None:
+        header = handler.headers.get("Authorization", "")
+        token = header[7:].strip() if header.lower().startswith("bearer ") else ""
+        if not token:
+            cookie = handler.headers.get("Cookie", "")
+            for part in cookie.split(";"):
+                key, _, value = part.strip().partition("=")
+                if key == "aicenter_session":
+                    token = value
+                    break
+        if not token:
+            return None
+        session = self.registry.get_session(token_hash(token))
+        if not session:
+            return None
+        user = self.registry.get_user(session["user_id"])
+        return user if user and user.get("status") == "active" else None
+
     def preview_target(self, thread: dict[str, Any], item_id: str) -> tuple[str, str] | None:
         if not self.supervisor.runtime or not thread.get("codex_thread_id"):
             return None
@@ -218,6 +238,12 @@ class Gateway:
                 scheme = self.headers.get("X-Forwarded-Proto", "http").split(",", 1)[0].strip()
                 return same_origin(self.headers.get("Origin"), self.headers.get("Host", ""), scheme)
 
+            def _user(self, required: bool = True) -> dict[str, Any] | None:
+                user = gateway.authenticate(self)
+                if required and user is None:
+                    self._json(401, {"error": "authentication required"}, close=True)
+                return user
+
             def do_GET(self) -> None:
                 path = urlsplit(self.path).path
                 query = parse_qs(urlsplit(self.path).query)
@@ -236,12 +262,20 @@ class Gateway:
                         "protocol": PROTOCOL,
                     })
                     return
+                if path == "/api/v1/auth/me":
+                    user = self._user()
+                    if user: self._json(200, {"user": public_user(user)})
+                    return
+                public_path = path in {"/", "/index.html"} or path.startswith("/static/")
+                user = self._user(required=not public_path)
+                if user is None and not public_path:
+                    return
                 if path == "/api/v1/threads" or path == "/threads":
                     include_archived = query.get("includeArchived", ["0"])[0] == "1"
-                    self._json(200, gateway.registry.list_threads(include_archived=include_archived))
+                    self._json(200, gateway.registry.list_threads(include_archived=include_archived, user_id=user["id"]))
                     return
                 if path == "/api/v1/projects":
-                    self._json(200, {"data": gateway.registry.list_projects()})
+                    self._json(200, {"data": gateway.registry.list_projects(user["id"])})
                     return
                 if path == "/api/v1/automations":
                     self._json(200, {"data": gateway.registry.list_automations()})
@@ -422,6 +456,33 @@ class Gateway:
                     self._json(403, {"error": "cross-origin request denied"}, close=True)
                     return
                 try:
+                    if self.path == "/api/v1/auth/login":
+                        body = self._body()
+                        account = gateway.registry.get_user_by_username(str(body.get("username", "")))
+                        if not account or account.get("status") != "active" or not verify_password(str(body.get("password", "")), account["password_hash"]):
+                            self._json(401, {"error": "invalid credentials"}, close=True)
+                            return
+                        token = new_token()
+                        gateway.registry.create_session(str(uuid.uuid4()), token_hash(token), account["id"], session_expiry())
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Set-Cookie", f"aicenter_session={token}; Path=/; HttpOnly; SameSite=Lax")
+                        payload = json.dumps({"user": public_user(account), "token": token}, ensure_ascii=True).encode()
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers(); self.wfile.write(payload)
+                        return
+                    if self.path == "/api/v1/auth/logout":
+                        token = self.headers.get("Authorization", "")[7:].strip() if self.headers.get("Authorization", "").lower().startswith("bearer ") else ""
+                        if not token:
+                            for part in self.headers.get("Cookie", "").split(";"):
+                                key, _, value = part.strip().partition("=")
+                                if key == "aicenter_session": token = value
+                        if token: gateway.registry.revoke_session(token_hash(token))
+                        self.send_response(204); self.send_header("Set-Cookie", "aicenter_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"); self.end_headers()
+                        return
+                    user = self._user()
+                    if user is None:
+                        return
                     if self.path.startswith("/api/v1/webhooks/"):
                         if not gateway.automations:
                             self._json(503, {"error": "automation scheduler unavailable"})
@@ -440,7 +501,8 @@ class Gateway:
                     path = urlsplit(self.path).path
                     body = self._body(MAX_COMMAND_BODY if path in {"/api/v1/commands", "/commands"} else MAX_JSON_BODY)
                     if path in ("/api/v1/commands", "/commands"):
-                        result = gateway.supervisor.submit(body)
+                        body.pop("user_id", None)
+                        result = gateway.supervisor.submit({**body, "user_id": user["id"]})
                         self._json(202, result)
                         return
                     parts = path.split("/")
@@ -470,7 +532,7 @@ class Gateway:
                         title = str(body.get("title", "")).strip()
                         if not title:
                             raise ValueError("title is required")
-                        project = gateway.registry.create_project(title)
+                        project = gateway.registry.create_project(title, user_id=user["id"])
                         gateway.events.broadcast({"kind": "registry/changed"})
                         self._json(201, project)
                         return
@@ -596,6 +658,9 @@ class Gateway:
                 if not self._same_origin():
                     self._json(403, {"error": "cross-origin request denied"}, close=True)
                     return
+                user = self._user()
+                if user is None:
+                    return
                 try:
                     body = self._body()
                     path = urlsplit(self.path).path
@@ -638,6 +703,9 @@ class Gateway:
             def do_DELETE(self) -> None:
                 if not self._same_origin():
                     self._json(403, {"error": "cross-origin request denied"}, close=True)
+                    return
+                user = self._user()
+                if user is None:
                     return
                 parsed = urlsplit(self.path)
                 parts = parsed.path.split("/")
@@ -682,6 +750,9 @@ class Gateway:
             def _websocket(self) -> None:
                 if not self._same_origin():
                     self._json(403, {"error": "cross-origin request denied"})
+                    return
+                user = self._user()
+                if user is None:
                     return
                 key = self.headers.get("Sec-WebSocket-Key")
                 if not key:
