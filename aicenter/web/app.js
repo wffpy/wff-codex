@@ -871,7 +871,11 @@ function renderItem(item) {
     row.append(details);
   } else if (item.type === 'fileChange') {
     const {details,body}=toolCard('文件变更','file-diff',item.status);
-    for(const change of item.changes||[]){body.append(metaList([['文件',change.path],['动作',change.kind?.type||'更新']])); body.append(outputBlock(change.diff));}
+    for(const change of item.changes||[]){
+      body.append(metaList([['文件',change.path],['动作',change.kind?.type||'更新']]));
+      body.append(outputBlock(change.diff));
+      if(item.status==='completed'&&/\.(?:html?|png|jpe?g|webp)$/i.test(change.path||''))body.append(makePreviewItem(item));
+    }
     row.append(details);
   } else if (item.type === 'mcpToolCall') {
     const {details,body}=toolCard(`${item.server} / ${item.tool}`,'blocks',item.status);

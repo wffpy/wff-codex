@@ -803,6 +803,7 @@ class RegistryTests(unittest.TestCase):
             image=workspace/"plot.png";image.write_bytes(b"png")
             self.assertEqual(item_target({"aggregatedOutput":f"Created {page}"},str(workspace)),("file",str(page.resolve())))
             self.assertEqual(item_target({"output":f"Saved {image}"},str(workspace)),("file",str(image.resolve())))
+            self.assertEqual(item_target({"type":"fileChange","changes":[{"path":str(page)}]},str(workspace)),("file",str(page.resolve())))
             outside=root/"outside.html";outside.write_text("private")
             self.assertIsNone(item_target({"aggregatedOutput":f"Created {outside}"},str(workspace)))
 

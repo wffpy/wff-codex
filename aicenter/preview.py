@@ -24,6 +24,12 @@ def item_target(item: dict, workspace: str) -> tuple[str, str] | None:
             path = Path(match.group(1).strip()).resolve()
             if _workspace_preview_file(path, workspace):
                 return "file", str(path)
+    for change in item.get("changes", []):
+        candidate = change.get("path") if isinstance(change, dict) else None
+        if isinstance(candidate, str):
+            path = Path(candidate).resolve()
+            if _workspace_preview_file(path, workspace):
+                return "file", str(path)
     return None
 
 
