@@ -189,6 +189,16 @@ class Gateway:
                 length = int(self.headers.get("Content-Length", "0"))
                 return json.loads(self.rfile.read(length) or b"{}")
 
+            def _workspace_preview_csp(self) -> str:
+                host = self.headers.get("Host", f"127.0.0.1:{self.server.server_port}")
+                origin = f"http://{host}"
+                return ("sandbox allow-scripts; default-src 'none'; "
+                        f"script-src 'unsafe-inline' {origin}; "
+                        f"style-src 'unsafe-inline' {origin}; "
+                        f"img-src {origin} data: blob:; font-src {origin} data:; "
+                        f"media-src {origin} data:; connect-src 'none'; "
+                        "form-action 'none'; base-uri 'none'; object-src 'none'")
+
             def _same_origin(self) -> bool:
                 scheme = self.headers.get("X-Forwarded-Proto", "http").split(",", 1)[0].strip()
                 return same_origin(self.headers.get("Origin"), self.headers.get("Host", ""), scheme)
@@ -245,7 +255,7 @@ class Gateway:
                         workspace = Path(thread["workspace"]).resolve()
                         relative = unquote("/".join(parts[6:]))
                         target = (workspace / relative).resolve()
-                        allowed_suffixes = {".html", ".htm", ".css", ".js", ".png", ".jpg", ".jpeg", ".webp", ".gif"}
+                        allowed_suffixes = {".html", ".htm", ".css", ".js", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".woff", ".woff2", ".ttf"}
                         if not target.is_relative_to(workspace) or not target.is_file() or target.suffix.lower() not in allowed_suffixes:
                             self._json(404, {"error": "asset unavailable"})
                             return
@@ -255,7 +265,7 @@ class Gateway:
                         content = target.read_bytes()
                         self.send_response(200)
                         self.send_header("Content-Type", mimetypes.guess_type(str(target))[0] or "application/octet-stream")
-                        self.send_header("Content-Security-Policy", "sandbox allow-scripts; default-src 'self' data:; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'none'; form-action 'none'; base-uri 'self'")
+                        self.send_header("Content-Security-Policy", self._workspace_preview_csp())
                         self.send_header("X-Content-Type-Options", "nosniff")
                         self.send_header("Content-Length", str(len(content)))
                         self.end_headers()
@@ -282,7 +292,7 @@ class Gateway:
                             content = Path(value).read_bytes()
                             self.send_response(200)
                             self.send_header("Content-Type", mimetypes.guess_type(value)[0] or "application/octet-stream")
-                            self.send_header("Content-Security-Policy", "sandbox allow-scripts; default-src 'self' data:; connect-src 'none'; form-action 'none'")
+                            self.send_header("Content-Security-Policy", self._workspace_preview_csp())
                             self.send_header("X-Content-Type-Options", "nosniff")
                             self.send_header("Content-Length", str(len(content)))
                             self.end_headers()
