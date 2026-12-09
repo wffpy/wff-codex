@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import threading
 import time
 import uuid
@@ -354,6 +355,95 @@ class Supervisor:
         else:
             command = None
         return {"thread": self.registry.get_thread(child_id), "command": command}
+
+    def rename_thread(self, thread_id: str, title: str) -> dict[str, Any]:
+        thread = self.registry.get_thread(thread_id)
+        if not thread:
+            raise ValueError("thread not found")
+        if thread.get("automation_run_id"):
+            raise ValueError("automation run threads cannot be renamed")
+        title = str(title).strip()
+        if not title or len(title) > 200:
+            raise ValueError("title must contain 1-200 characters")
+        if thread.get("codex_thread_id"):
+            if not self.runtime or not self.runtime.healthy():
+                raise AppServerError("app-server runtime is unavailable")
+            self.runtime.request("thread/name/set", {"threadId": thread["codex_thread_id"], "name": title})
+        result = self.registry.update_thread(thread_id, title=title)
+        self.broadcast({"kind": "registry/changed"})
+        return result  # type: ignore[return-value]
+
+    def move_thread(self, thread_id: str, project_id: str | None) -> dict[str, Any]:
+        thread = self.registry.get_thread(thread_id)
+        if not thread:
+            raise ValueError("thread not found")
+        if thread.get("automation_run_id"):
+            raise ValueError("automation run threads cannot be moved")
+        if project_id is not None and not self.registry.get_project(project_id):
+            raise ValueError("project not found")
+        result = self.registry.update_thread(thread_id, project_id=project_id)
+        self.broadcast({"kind": "registry/changed"})
+        return result  # type: ignore[return-value]
+
+    def archive_thread(self, thread_id: str, archived: bool) -> dict[str, Any]:
+        thread = self.registry.get_thread(thread_id)
+        if not thread:
+            raise ValueError("thread not found")
+        if thread.get("automation_run_id"):
+            raise ValueError("automation run threads cannot be archived")
+        if thread["status"] == "running":
+            raise ConflictError("a running thread cannot be archived")
+        native_id = thread.get("codex_thread_id")
+        if native_id:
+            if not self.runtime or not self.runtime.healthy():
+                raise AppServerError("app-server runtime is unavailable")
+            method = "thread/archive" if archived else "thread/unarchive"
+            self.runtime.request(method, {"threadId": native_id})
+        result = self.registry.update_thread(thread_id, archived=int(archived), status=thread["status"])
+        self.broadcast({"kind": "registry/changed"})
+        return result  # type: ignore[return-value]
+
+    def delete_thread(self, thread_id: str) -> dict[str, Any]:
+        thread = self.registry.get_thread(thread_id)
+        if not thread:
+            raise ValueError("thread not found")
+        if thread.get("automation_run_id") or thread.get("automation_id"):
+            raise ValueError("automation threads cannot be permanently deleted from chat")
+        if thread["status"] == "running":
+            raise ConflictError("a running thread cannot be permanently deleted")
+        workspace = Path(thread["workspace"]).resolve()
+        workspace_root = (self.root / "workspaces").resolve()
+        if not workspace.is_relative_to(workspace_root):
+            raise ValueError("chat workspace is outside the managed workspaces root")
+        native_id = thread.get("codex_thread_id")
+        if native_id:
+            if not self.runtime or not self.runtime.healthy():
+                raise AppServerError("app-server runtime is unavailable")
+            self.runtime.request("thread/delete", {"threadId": native_id})
+        deleted = self.registry.delete_thread(thread_id)
+        if not thread.get("project_id"):
+            shutil.rmtree(workspace, ignore_errors=True)
+        self.broadcast({"kind": "registry/changed"})
+        return deleted or thread
+
+    def delete_project(self, project_id: str) -> dict[str, Any]:
+        project = self.registry.get_project(project_id)
+        if not project:
+            raise ValueError("project not found")
+        workspace = Path(project["workspace"]).resolve()
+        if not workspace.is_relative_to((self.root / "workspaces" / "projects").resolve()):
+            raise ValueError("project workspace is outside the managed projects root")
+        threads = [thread for thread in self.registry.list_threads(include_archived=True)["data"] if thread.get("project_id") == project_id]
+        if any(thread["status"] == "running" for thread in threads):
+            raise ConflictError("project contains a running chat")
+        if any(thread.get("automation_id") or thread.get("automation_run_id") for thread in threads):
+            raise ConflictError("project contains an Automation chat that cannot be permanently deleted here")
+        for thread in threads:
+            self.delete_thread(thread["id"])
+        deleted = self.registry.remove_project(project_id)
+        shutil.rmtree(workspace, ignore_errors=True)
+        self.broadcast({"kind": "registry/changed"})
+        return deleted or project
 
     def cancel_parent(self, parent_thread_id: str, timeout: float = 10) -> dict[str, Any]:
         children = self.registry.children(parent_thread_id)

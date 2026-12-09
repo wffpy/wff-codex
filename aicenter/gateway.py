@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs
 from urllib.parse import quote
+from urllib.parse import unquote
 from urllib.parse import urlsplit
 
 from . import __version__
@@ -211,7 +212,8 @@ class Gateway:
                     })
                     return
                 if path == "/api/v1/threads" or path == "/threads":
-                    self._json(200, gateway.registry.list_threads())
+                    include_archived = query.get("includeArchived", ["0"])[0] == "1"
+                    self._json(200, gateway.registry.list_threads(include_archived=include_archived))
                     return
                 if path == "/api/v1/projects":
                     self._json(200, {"data": gateway.registry.list_projects()})
@@ -238,6 +240,26 @@ class Gateway:
                     thread = gateway.registry.get_thread(thread_id)
                     if not thread:
                         self._json(404, {"error": "thread not found"})
+                        return
+                    if len(parts) >= 7 and parts[5] == "assets":
+                        workspace = Path(thread["workspace"]).resolve()
+                        relative = unquote("/".join(parts[6:]))
+                        target = (workspace / relative).resolve()
+                        allowed_suffixes = {".html", ".htm", ".css", ".js", ".png", ".jpg", ".jpeg", ".webp", ".gif"}
+                        if not target.is_relative_to(workspace) or not target.is_file() or target.suffix.lower() not in allowed_suffixes:
+                            self._json(404, {"error": "asset unavailable"})
+                            return
+                        if target.stat().st_size > 10 * 1024 * 1024:
+                            self._json(413, {"error": "asset is too large"})
+                            return
+                        content = target.read_bytes()
+                        self.send_response(200)
+                        self.send_header("Content-Type", mimetypes.guess_type(str(target))[0] or "application/octet-stream")
+                        self.send_header("Content-Security-Policy", "sandbox allow-scripts; default-src 'self' data:; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'none'; form-action 'none'; base-uri 'self'")
+                        self.send_header("X-Content-Type-Options", "nosniff")
+                        self.send_header("Content-Length", str(len(content)))
+                        self.end_headers()
+                        self.wfile.write(content)
                         return
                     if len(parts) >= 6 and parts[5] == "preview":
                         item_id = query.get("itemId", [""])[0]
@@ -266,8 +288,14 @@ class Gateway:
                             self.end_headers()
                             self.wfile.write(content)
                         elif len(parts) == 6:
-                            url = value if kind == "url" else f"/api/v1/threads/{thread_id}/preview/content?itemId={quote(item_id)}"
-                            self._json(200, {"url": url, "kind": kind})
+                            media_type = None
+                            if kind == "file":
+                                relative = Path(value).resolve().relative_to(Path(thread["workspace"]).resolve()).as_posix()
+                                url = f"/api/v1/threads/{thread_id}/assets/{quote(relative, safe='/')}"
+                                media_type = mimetypes.guess_type(value)[0]
+                            else:
+                                url = value
+                            self._json(200, {"url": url, "kind": kind, "mediaType": media_type})
                         else:
                             self._json(404, {"error": "not found"})
                         return
@@ -334,11 +362,14 @@ class Gateway:
                     return
                 if path.startswith("/static/"):
                     asset = path[len("/static/"):]
-                    allowed = {"app.css", "app.js", "vendor/marked.min.js", "vendor/purify.min.js", "vendor/lucide.min.js"}
-                    if asset not in allowed:
+                    allowed = {"app.css", "app.js", "vendor/marked.min.js", "vendor/purify.min.js", "vendor/lucide.min.js",
+                               "vendor/katex/katex.min.css", "vendor/katex/katex.min.js", "vendor/katex/auto-render.min.js"}
+                    font_asset = asset.startswith("vendor/katex/fonts/") and Path(asset).suffix.lower() in {".woff", ".woff2", ".ttf"}
+                    target = (gateway.static_dir / asset).resolve()
+                    if (asset not in allowed and not font_asset) or not target.is_relative_to(gateway.static_dir.resolve()) or not target.is_file():
                         self._json(404, {"error": "not found"})
                         return
-                    content = (gateway.static_dir / asset).read_bytes()
+                    content = target.read_bytes()
                     self.send_response(200)
                     self.send_header("Content-Type", mimetypes.guess_type(asset)[0] or "application/octet-stream")
                     self.send_header("Cache-Control", "no-cache")
@@ -393,6 +424,23 @@ class Gateway:
                         project = gateway.registry.create_project(title)
                         gateway.events.broadcast({"kind": "registry/changed"})
                         self._json(201, project)
+                        return
+                    parts = urlsplit(self.path).path.split("/")
+                    if len(parts) == 6 and parts[:4] == ["", "api", "v1", "projects"] and parts[5] == "archive-chats":
+                        project_id = parts[4]
+                        if not gateway.registry.get_project(project_id):
+                            raise ValueError("project not found")
+                        threads = [thread for thread in gateway.registry.list_threads(include_archived=True)["data"] if thread.get("project_id") == project_id and not thread.get("archived")]
+                        if any(thread["status"] == "running" for thread in threads):
+                            raise ConflictError("project contains a running chat")
+                        if any(thread.get("automation_id") or thread.get("automation_run_id") for thread in threads):
+                            raise ConflictError("project contains an Automation chat that cannot be archived here")
+                        results = [gateway.supervisor.archive_thread(thread["id"], True) for thread in threads]
+                        self._json(200, {"archived": len(results)})
+                        return
+                    if len(parts) == 6 and parts[:4] == ["", "api", "v1", "threads"] and parts[5] in {"archive", "unarchive"}:
+                        result = gateway.supervisor.archive_thread(parts[4], parts[5] == "archive")
+                        self._json(200, result)
                         return
                     if self.path == "/api/v1/automations":
                         if not gateway.automations:
@@ -492,6 +540,71 @@ class Gateway:
                     self._json(403, {"error": str(exc)})
                 except Exception as exc:
                     self._json(500, {"error": str(exc)})
+
+            def do_PATCH(self) -> None:
+                if not self._same_origin():
+                    self._json(403, {"error": "cross-origin request denied"}, close=True)
+                    return
+                try:
+                    body = self._body()
+                    path = urlsplit(self.path).path
+                    parts = path.split("/")
+                    if len(parts) == 5 and parts[:4] == ["", "api", "v1", "projects"]:
+                        project_id = parts[4]
+                        project = gateway.registry.update_project(project_id, str(body.get("title", "")))
+                        if not project:
+                            self._json(404, {"error": "project not found"})
+                            return
+                        gateway.events.broadcast({"kind": "registry/changed"})
+                        self._json(200, project)
+                        return
+                    if len(parts) == 5 and parts[:4] == ["", "api", "v1", "threads"]:
+                        thread_id = parts[4]
+                        thread = gateway.registry.get_thread(thread_id)
+                        if not thread:
+                            self._json(404, {"error": "thread not found"})
+                            return
+                        if "title" in body:
+                            thread = gateway.supervisor.rename_thread(thread_id, str(body["title"]))
+                        if "project_id" in body:
+                            thread = gateway.supervisor.move_thread(thread_id, body.get("project_id"))
+                        self._json(200, thread)
+                        return
+                    self._json(404, {"error": "not found"})
+                except ConflictError as exc:
+                    self._json(409, {"error": str(exc)})
+                except (ValueError, KeyError, json.JSONDecodeError) as exc:
+                    self._json(400, {"error": str(exc)})
+                except Exception as exc:
+                    self._json(500, {"error": str(exc)})
+
+            def do_DELETE(self) -> None:
+                if not self._same_origin():
+                    self._json(403, {"error": "cross-origin request denied"}, close=True)
+                    return
+                parsed = urlsplit(self.path)
+                parts = parsed.path.split("/")
+                if len(parts) == 5 and parts[:4] == ["", "api", "v1", "projects"]:
+                    permanent = parse_qs(parsed.query).get("permanent", ["0"])[0] == "1"
+                    project = gateway.supervisor.delete_project(parts[4]) if permanent else gateway.registry.remove_project(parts[4])
+                    if not project:
+                        self._json(404, {"error": "project not found"})
+                        return
+                    gateway.events.broadcast({"kind": "registry/changed"})
+                    self._json(200, {"removed": not permanent, "deleted": permanent, "projectId": parts[4]})
+                    return
+                if len(parts) == 5 and parts[:4] == ["", "api", "v1", "threads"]:
+                    try:
+                        deleted = gateway.supervisor.delete_thread(parts[4])
+                        self._json(200, {"deleted": True, "threadId": deleted["id"]})
+                    except ConflictError as exc:
+                        self._json(409, {"error": str(exc)})
+                    except ValueError as exc:
+                        self._json(400, {"error": str(exc)})
+                    except Exception as exc:
+                        self._json(500, {"error": str(exc)})
+                    return
+                self._json(404, {"error": "not found"})
 
             def do_OPTIONS(self) -> None:
                 if not self._same_origin():

@@ -796,6 +796,44 @@ class RegistryTests(unittest.TestCase):
             self.assertIsNone(item_target({"mcpAppResourceUri": "javascript:alert(1)"}, str(workspace)))
             self.assertEqual(item_target({"mcpAppResourceUri": "https://example.test/preview"}, str(workspace)), ("url", "https://example.test/preview"))
 
+    def test_command_output_can_reference_workspace_html_and_images(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp);workspace=root/"chat";workspace.mkdir()
+            page=workspace/"report.html";page.write_text("<h1>Report</h1>")
+            image=workspace/"plot.png";image.write_bytes(b"png")
+            self.assertEqual(item_target({"aggregatedOutput":f"Created {page}"},str(workspace)),("file",str(page.resolve())))
+            self.assertEqual(item_target({"output":f"Saved {image}"},str(workspace)),("file",str(image.resolve())))
+            outside=root/"outside.html";outside.write_text("private")
+            self.assertIsNone(item_target({"aggregatedOutput":f"Created {outside}"},str(workspace)))
+
+    def test_permanent_chat_delete_removes_only_managed_standalone_workspace(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp);registry=Registry(root/"registry.db");supervisor=Supervisor(registry,root,"unused")
+            standalone=root/"workspaces"/"chats"/"standalone";standalone.mkdir(parents=True)
+            (standalone/"keep.txt").write_text("delete")
+            chat=registry.create_thread(str(standalone),"code",thread_id="standalone")
+            project=registry.create_project("Keep shared workspace")
+            shared=Path(project["workspace"]);(shared/"keep.txt").write_text("keep")
+            project_chat=registry.create_thread(str(shared),"code",thread_id="project-chat",project_id=project["id"])
+            supervisor.delete_thread(chat["id"])
+            self.assertIsNone(registry.get_thread(chat["id"]))
+            self.assertFalse(standalone.exists())
+            supervisor.delete_thread(project_chat["id"])
+            self.assertIsNone(registry.get_thread(project_chat["id"]))
+            self.assertTrue(shared.is_dir())
+            self.assertEqual((shared/"keep.txt").read_text(),"keep")
+
+    def test_permanent_project_delete_removes_project_threads_and_workspace(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp);registry=Registry(root/"registry.db");supervisor=Supervisor(registry,root,"unused")
+            project=registry.create_project("Delete me");workspace=Path(project["workspace"]);(workspace/"file.txt").write_text("delete")
+            thread=registry.create_thread(str(workspace),"code",thread_id="project-delete-chat",project_id=project["id"])
+            removed=supervisor.delete_project(project["id"])
+            self.assertEqual(removed["id"],project["id"])
+            self.assertIsNone(registry.get_project(project["id"]))
+            self.assertIsNone(registry.get_thread(thread["id"]))
+            self.assertFalse(workspace.exists())
+
     def test_unknown_reconcile_requires_native_message_id(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

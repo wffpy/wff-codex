@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sqlite3
 import threading
 import time
@@ -41,6 +42,7 @@ class Registry:
                     status TEXT NOT NULL,
                     mode TEXT NOT NULL DEFAULT 'online',
                     project_id TEXT,
+                    archived INTEGER NOT NULL DEFAULT 0,
                     parent_thread_id TEXT,
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL
@@ -216,6 +218,8 @@ class Registry:
             columns = {row[1] for row in self.db.execute("PRAGMA table_info(threads)").fetchall()}
             if "project_id" not in columns:
                 self.db.execute("ALTER TABLE threads ADD COLUMN project_id TEXT")
+            if "archived" not in columns:
+                self.db.execute("ALTER TABLE threads ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
             if "automation_id" not in columns:
                 self.db.execute("ALTER TABLE threads ADD COLUMN automation_id TEXT")
             if "automation_run_id" not in columns:
@@ -286,9 +290,12 @@ class Registry:
         with self._lock:
             return self._row(self.db.execute("SELECT * FROM threads WHERE codex_thread_id=?", (native_thread_id,)).fetchone())
 
-    def list_threads(self, after: int | None = None) -> dict[str, Any]:
+    def list_threads(self, after: int | None = None, include_archived: bool = False) -> dict[str, Any]:
         with self._lock:
-            rows = self.db.execute("SELECT * FROM threads ORDER BY updated_at DESC").fetchall()
+            query = "SELECT * FROM threads"
+            if not include_archived:
+                query += " WHERE archived=0"
+            rows = self.db.execute(query + " ORDER BY updated_at DESC").fetchall()
             seq = self.db.execute("SELECT COALESCE(MAX(id),0) FROM events").fetchone()[0]
         return {"data": [dict(row) for row in rows], "registrySeq": seq}
 
@@ -308,6 +315,52 @@ class Registry:
         with self._lock:
             rows = self.db.execute("SELECT * FROM projects ORDER BY updated_at DESC").fetchall()
         return [dict(row) for row in rows]
+
+    def update_project(self, project_id: str, title: str) -> dict[str, Any] | None:
+        title = title.strip()
+        if not title:
+            raise ValueError("title is required")
+        self._execute("UPDATE projects SET title=?,updated_at=? WHERE id=?", (title, now(), project_id))
+        project = self.get_project(project_id)
+        if project:
+            self.audit("project", project_id, "renamed", {"title": title})
+        return project
+
+    def remove_project(self, project_id: str) -> dict[str, Any] | None:
+        with self._lock, self.db:
+            row = self.db.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
+            if row is None:
+                return None
+            project = dict(row)
+            self.db.execute("UPDATE threads SET project_id=NULL,updated_at=? WHERE project_id=?", (now(), project_id))
+            self.db.execute("UPDATE automations SET project_id=NULL,updated_at=? WHERE project_id=?", (now(), project_id))
+            self.db.execute("DELETE FROM projects WHERE id=?", (project_id,))
+            self.db.execute("INSERT INTO audit(entity_type,entity_id,action,payload,created_at) VALUES(?,?,?,?,?)",
+                            ("project", project_id, "removed", json.dumps({"title": project["title"]}), now()))
+        return project
+
+    def delete_project(self, project_id: str, root: Path) -> dict[str, Any] | None:
+        with self._lock:
+            row = self.db.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
+            threads = self.db.execute("SELECT * FROM threads WHERE project_id=?", (project_id,)).fetchall()
+        if row is None:
+            return None
+        project = dict(row)
+        project_workspace = Path(project["workspace"]).resolve()
+        projects_root = (root / "workspaces" / "projects").resolve()
+        if not project_workspace.is_relative_to(projects_root):
+            raise ValueError("project workspace is outside the managed projects root")
+        for thread in threads:
+            if thread["status"] == "running":
+                raise ValueError("project contains a running chat")
+        for thread in threads:
+            self.delete_thread(thread["id"])
+        with self._lock, self.db:
+            self.db.execute("UPDATE automations SET enabled=0,archived=1,updated_at=? WHERE project_id=?", (now(), project_id))
+            self.db.execute("DELETE FROM projects WHERE id=?", (project_id,))
+        shutil.rmtree(project_workspace, ignore_errors=True)
+        self.audit("project", project_id, "deleted", {"title": project["title"], "workspace": str(project_workspace)})
+        return project
 
     @staticmethod
     def _automation_row(row: sqlite3.Row | None) -> dict[str, Any] | None:
@@ -529,7 +582,7 @@ class Registry:
                 run["definition"].get("event", {}).get("number") == pull_number]
 
     def update_thread(self, thread_id: str, **fields: Any) -> dict[str, Any] | None:
-        allowed = {"title", "codex_thread_id", "status", "profile", "approval_mode", "mode", "workspace", "project_id", "parent_thread_id"}
+        allowed = {"title", "codex_thread_id", "status", "profile", "approval_mode", "mode", "workspace", "project_id", "archived", "parent_thread_id"}
         changes = {key: value for key, value in fields.items() if key in allowed}
         if not changes:
             return self.get_thread(thread_id)
@@ -537,6 +590,26 @@ class Registry:
         clause = ",".join(f"{key}=?" for key in changes)
         self._execute(f"UPDATE threads SET {clause} WHERE id=?", tuple(changes.values()) + (thread_id,))
         return self.get_thread(thread_id)
+
+    def delete_thread(self, thread_id: str) -> dict[str, Any] | None:
+        with self._lock, self.db:
+            row = self.db.execute("SELECT * FROM threads WHERE id=?", (thread_id,)).fetchone()
+            if row is None:
+                return None
+            thread = dict(row)
+            command_ids = [value[0] for value in self.db.execute("SELECT id FROM commands WHERE thread_id=?", (thread_id,)).fetchall()]
+            if command_ids:
+                placeholders = ",".join("?" for _ in command_ids)
+                self.db.execute(f"DELETE FROM voices WHERE command_id IN ({placeholders})", command_ids)
+            self.db.execute("DELETE FROM pending_requests WHERE thread_id=?", (thread_id,))
+            self.db.execute("DELETE FROM operations WHERE thread_id=?", (thread_id,))
+            self.db.execute("DELETE FROM events WHERE thread_id=?", (thread_id,))
+            self.db.execute("DELETE FROM commands WHERE thread_id=?", (thread_id,))
+            self.db.execute("DELETE FROM task_links WHERE parent_thread_id=? OR child_thread_id=?", (thread_id, thread_id))
+            self.db.execute("DELETE FROM threads WHERE id=?", (thread_id,))
+            self.db.execute("INSERT INTO audit(entity_type,entity_id,action,payload,created_at) VALUES(?,?,?,?,?)",
+                            ("thread", thread_id, "deleted", json.dumps({"title": thread["title"]}), now()))
+        return thread
 
     def create_command(self, data: dict[str, Any]) -> dict[str, Any]:
         timestamp = now()

@@ -1,5 +1,25 @@
 # AICenter Implementation Log
 
+## 2026-12-09: rich output and project/chat actions
+
+- AICenter runs a `codex app-server` child process and connects to it over a
+  loopback WebSocket JSON-RPC channel; it does not use a separate
+  `codex-server` HTTP service.
+- Markdown replies now render raster images and LaTeX via locally served
+  KaTeX assets. Generated HTML and image files inside a chat workspace can be
+  previewed inline; HTML runs in a sandboxed iframe with network connections
+  disabled.
+- Added project and chat context menus for rename, pin, unread state, project
+  moves, branch chat, archive/unarchive, and link copy. Removing a project
+  keeps chats as standalone chats; the separate permanent-delete action removes
+  the project workspace and chats.
+- Permanent chat deletion removes its native thread, AICenter history, and
+  standalone managed workspace. Deleting one chat in a project preserves the
+  shared project files. Running and Automation chats cannot be permanently
+  deleted from these menus.
+- Added regression coverage for generated-file preview validation and
+  permanent chat/project workspace deletion. All 43 AICenter tests pass.
+
 ## 2026-12-08: simplify composer permission controls
 
 - Replaced the Chinese inline permission explanations with compact English

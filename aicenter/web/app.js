@@ -44,6 +44,10 @@ const state = {
   runtime: false,
   search: '',
   openProjects: JSON.parse(localStorage.getItem('aicenter.openProjects') || '{}'),
+  projectPins: JSON.parse(localStorage.getItem('aicenter.projectPins') || '{}'),
+  chatPins: JSON.parse(localStorage.getItem('aicenter.chatPins') || '{}'),
+  chatUnread: JSON.parse(localStorage.getItem('aicenter.chatUnread') || '{}'),
+  showArchived: false,
   expandedProjects: {},
   scrollPositions: JSON.parse(localStorage.getItem('aicenter.scrollPositions') || '{}'),
   visited: JSON.parse(sessionStorage.getItem('aicenter.visited') || '[]'),
@@ -193,17 +197,24 @@ function sidebarVisible() {
 }
 
 function makeChatButton(thread) {
+  const row = document.createElement('div');
+  row.className = 'chat-row';
   const button = document.createElement('button');
   button.type = 'button';
-  button.className = 'chat-link' + (thread.id === state.selected ? ' active' : '') + (thread.status === 'running' ? ' running' : '');
+  button.className = 'chat-link' + (thread.id === state.selected ? ' active' : '') + (thread.status === 'running' ? ' running' : '') + (state.chatUnread[thread.id] ? ' unread' : '') + (thread.archived ? ' archived' : '');
   button.title = thread.title || thread.id;
   button.appendChild(document.createElement('span')).className = 'chat-dot';
   const title = document.createElement('span');
   title.className = 'chat-name';
   title.textContent = thread.title || thread.id;
   button.appendChild(title);
-  button.addEventListener('click', () => openThread(thread.id));
-  return button;
+  button.addEventListener('click', () => thread.archived ? unarchiveThread(thread.id) : openThread(thread.id));
+  button.addEventListener('contextmenu', event => openThreadMenu(event, thread));
+  const more = document.createElement('button');
+  more.type = 'button'; more.className = 'icon-button chat-actions'; more.title = 'Chat actions'; more.setAttribute('aria-label', more.title); more.append(icon('ellipsis'));
+  more.addEventListener('click', event => openThreadMenu(event, thread));
+  row.append(button, more);
+  return row;
 }
 
 function renderSidebar() {
@@ -211,15 +222,18 @@ function renderSidebar() {
   const standalone = $('standalone-list');
   projects.replaceChildren();
   standalone.replaceChildren();
-  for (const project of state.projects) {
-    const children = state.threads.filter(thread => thread.project_id === project.id);
+  const orderedProjects = [...state.projects].sort((a,b) => Number(!!state.projectPins[b.id])-Number(!!state.projectPins[a.id]));
+  for (const project of orderedProjects) {
+    const allChildren = state.threads.filter(thread => thread.project_id === project.id);
+    const children = allChildren.filter(thread => !!thread.archived === state.showArchived);
     const expanded = state.openProjects[project.id] !== false;
     const row = document.createElement('div');
     row.className = 'project-row';
     const toggle = document.createElement('button');
     toggle.type = 'button';
     toggle.className = 'project-toggle';
-    toggle.title = expanded ? '收起项目' : '展开项目';
+    toggle.title = expanded ? 'Collapse project' : 'Expand project';
+    toggle.addEventListener('contextmenu', event => openProjectMenu(event, project));
     toggle.append(icon(expanded ? 'chevron-down' : 'chevron-right'));
     const name = document.createElement('span');
     name.textContent = project.title;
@@ -236,7 +250,11 @@ function renderSidebar() {
     create.setAttribute('aria-label', create.title);
     create.append(icon('plus'));
     create.addEventListener('click', () => openDraft(project.id));
-    row.append(toggle, create);
+    const actions = document.createElement('div'); actions.className = 'project-actions';
+    const more = document.createElement('button'); more.type='button'; more.className='icon-button'; more.title='Project actions'; more.setAttribute('aria-label',more.title); more.append(icon('ellipsis'));
+    more.addEventListener('click', event => openProjectMenu(event, project));
+    actions.append(more, create);
+    row.append(toggle, actions);
     projects.append(row);
     if (expanded) {
       const list = document.createElement('div');
@@ -245,29 +263,94 @@ function renderSidebar() {
       if (!children.length) {
         const empty = document.createElement('div');
         empty.className = 'empty-project';
-        empty.textContent = '暂无聊天';
+        empty.textContent = state.showArchived ? 'No archived chats' : 'No chats';
         list.append(empty);
       }
       for (const thread of shown) list.append(makeChatButton(thread));
       if (children.length > 6) {
         const more = document.createElement('button');
         more.className = 'show-more';
-        more.textContent = state.expandedProjects[project.id] ? '收起' : '展开显示';
+        more.textContent = state.expandedProjects[project.id] ? 'Show fewer' : 'Show more';
         more.addEventListener('click', () => {state.expandedProjects[project.id] = !state.expandedProjects[project.id]; renderSidebar();});
         list.append(more);
       }
       projects.append(list);
     }
   }
-  const chats = state.threads.filter(thread => !thread.project_id);
+  const chats = state.threads.filter(thread => !thread.project_id && !!thread.archived === state.showArchived)
+    .sort((a,b) => Number(!!state.chatPins[b.id])-Number(!!state.chatPins[a.id]));
   for (const thread of chats) standalone.append(makeChatButton(thread));
   if (!chats.length) {
     const empty = document.createElement('div');
     empty.className = 'empty-project';
-    empty.textContent = '暂无聊天';
+    empty.textContent = state.showArchived ? 'No archived chats' : 'No chats';
     standalone.append(empty);
   }
   refreshIcons();
+}
+
+function closeSidebarMenu() {
+  const menu=$('sidebar-menu');menu.hidden=true;menu.replaceChildren();
+}
+
+function showSidebarMenu(event,items,position=null) {
+  event?.preventDefault();event?.stopPropagation();
+  position=position||{x:event?.clientX||8,y:event?.clientY||8};
+  const menu=$('sidebar-menu');menu.replaceChildren();
+  for(const item of items) {
+    if(item.separator){const line=document.createElement('div');line.className='menu-separator';menu.append(line);continue;}
+    const button=document.createElement('button');button.type='button';button.setAttribute('role','menuitem');
+    if(item.danger)button.classList.add('danger');
+    if(item.icon)button.append(icon(item.icon));
+    const label=document.createElement('span');label.textContent=item.label;button.append(label);
+    if(item.suffix){const suffix=document.createElement('span');suffix.className='menu-suffix';suffix.textContent=item.suffix;button.append(suffix);}
+    button.addEventListener('click',async actionEvent=>{
+      actionEvent.stopPropagation();
+      if(item.children){showSidebarMenu(null,[{label:'Back',icon:'arrow-left',action:()=>showSidebarMenu(null,items,position)},...item.children],position);return;}
+      closeSidebarMenu();
+      try{await item.action?.();}catch(error){showRuntimeNote(error.message);}
+    });
+    menu.append(button);
+  }
+  menu.hidden=false;
+  const x=position?.x??event?.clientX??8,y=position?.y??event?.clientY??8,bounds=menu.getBoundingClientRect();
+  menu.style.left=`${Math.max(8,Math.min(x,innerWidth-bounds.width-8))}px`;
+  menu.style.top=`${Math.max(8,Math.min(y,innerHeight-bounds.height-8))}px`;
+}
+
+function openRenameDialog(kind,entity) {
+  state.renameContext={kind,id:entity.id};
+  $('rename-heading').textContent=kind==='project'?'Rename project':'Rename chat';
+  $('rename-input').value=entity.title||'';$('rename-dialog').showModal();$('rename-input').focus();$('rename-input').select();
+}
+
+function openProjectMenu(event,project) {
+  const pinned=!!state.projectPins[project.id];
+  showSidebarMenu(event,[
+    {label:pinned?'Unpin':'Pin',icon:'pin',action:()=>{state.projectPins[project.id]=!pinned;localStorage.setItem('aicenter.projectPins',JSON.stringify(state.projectPins));renderSidebar();}},
+    {label:'Edit',icon:'settings',action:()=>openRenameDialog('project',project)},
+    {label:'Archive chats',icon:'archive',action:async()=>{await jsonPost(`/projects/${encodeURIComponent(project.id)}/archive-chats`,{});await loadSidebar();}},
+    {separator:true},
+    {label:'Remove project',icon:'x',danger:true,action:async()=>{if(!window.confirm(`Remove project “${project.title}”? Its chats will remain as standalone chats.`))return;await api(`/projects/${encodeURIComponent(project.id)}`,{method:'DELETE'});await loadSidebar();}},
+    {label:'Delete project and workspace',icon:'trash-2',danger:true,action:async()=>{if(!window.confirm(`Permanently delete project “${project.title}”, its chats, and all files in its project workspace? This cannot be undone.`))return;await api(`/projects/${encodeURIComponent(project.id)}?permanent=1`,{method:'DELETE'});if(state.thread?.project_id===project.id)openDraft(null);await loadSidebar();}},
+  ]);
+}
+
+function openThreadMenu(event,thread) {
+  const pinned=!!state.chatPins[thread.id];
+  const projects=[{label:'Standalone',icon:thread.project_id?undefined:'check',action:async()=>{await api(`/threads/${encodeURIComponent(thread.id)}`,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({project_id:null})});await loadSidebar();}}];
+  for(const project of state.projects)projects.push({label:project.title,icon:project.id===thread.project_id?'check':undefined,action:async()=>{await api(`/threads/${encodeURIComponent(thread.id)}`,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({project_id:project.id})});await loadSidebar();}});
+  showSidebarMenu(event,[
+    {label:'Rename',icon:'pencil',action:()=>openRenameDialog('thread',thread)},
+    {label:pinned?'Unpin':'Pin',icon:'pin',action:()=>{state.chatPins[thread.id]=!pinned;localStorage.setItem('aicenter.chatPins',JSON.stringify(state.chatPins));renderSidebar();}},
+    {label:state.chatUnread[thread.id]?'Mark as read':'Mark as unread',icon:'eye',action:()=>{state.chatUnread[thread.id]=!state.chatUnread[thread.id];localStorage.setItem('aicenter.chatUnread',JSON.stringify(state.chatUnread));renderSidebar();}},
+    {label:'Project',icon:'folder',suffix:'›',children:projects},
+    {label:'Branch chat',icon:'git-branch',action:async()=>{const result=await jsonPost(`/threads/${encodeURIComponent(thread.id)}/children`,{});await loadSidebar();if(result.thread?.id)openThread(result.thread.id);}},
+    {label:'Copy link',icon:'copy',action:()=>navigator.clipboard.writeText(`${location.origin}/?thread=${encodeURIComponent(thread.id)}`)},
+    {separator:true},
+    {label:thread.archived?'Unarchive':'Archive',icon:'archive',action:async()=>{await jsonPost(`/threads/${encodeURIComponent(thread.id)}/${thread.archived?'unarchive':'archive'}`,{});if(state.selected===thread.id)openDraft(thread.project_id||null);await loadSidebar();}},
+    {label:'Permanently delete chat',icon:'trash-2',danger:true,action:async()=>{if(!window.confirm(`Permanently delete “${thread.title}”, its history, and its workspace files? This cannot be undone.`))return;await api(`/threads/${encodeURIComponent(thread.id)}`,{method:'DELETE'});if(state.selected===thread.id)openDraft(thread.project_id||null);await loadSidebar();}},
+  ]);
 }
 
 function setTitle() {
@@ -396,7 +479,7 @@ function openDraft(projectId = null, visit = true) {
 
 async function loadSidebar() {
   try {
-    const [projects, threads] = await Promise.all([api('/projects'), api('/threads')]);
+    const [projects, threads] = await Promise.all([api('/projects'), api(`/threads${state.showArchived?'?includeArchived=1':''}`)]);
     state.projects = projects.data || [];
     state.threads = threads.data || [];
     if (state.selected) state.thread = state.threads.find(thread => thread.id === state.selected) || state.thread;
@@ -405,6 +488,16 @@ async function loadSidebar() {
   } catch (error) {
     showRuntimeNote(error.message);
   }
+}
+
+async function renameEntity() {
+  const context=state.renameContext;
+  const title=$('rename-input').value.trim();
+  if(!context||!title)return;
+  const path=context.kind==='project'?`/projects/${encodeURIComponent(context.id)}`:`/threads/${encodeURIComponent(context.id)}`;
+  await api(path,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({title})});
+  $('rename-dialog').close();state.renameContext=null;await loadSidebar();
+  if(context.kind==='thread'&&state.selected===context.id)openThread(context.id,false);
 }
 
 function historyItem(entry) {
@@ -606,6 +699,18 @@ function renderMarkdown(container, text, complete) {
     if (!['http:', 'https:'].includes(url.protocol)) link.removeAttribute('href');
     else {link.target='_blank'; link.rel='noopener noreferrer';}
   }
+  for (const image of container.querySelectorAll('img[src]')) {
+    try {
+      const url = new URL(image.getAttribute('src'), location.href);
+      if (!['http:', 'https:', 'data:'].includes(url.protocol) || (url.protocol === 'data:' && !/^data:image\/(png|jpeg|gif|webp);/i.test(url.href))) {
+        image.removeAttribute('src');
+        continue;
+      }
+      image.loading = 'lazy';
+      image.decoding = 'async';
+      image.referrerPolicy = 'no-referrer';
+    } catch { image.removeAttribute('src'); }
+  }
   for (const pre of [...container.querySelectorAll('pre')]) {
     const code = pre.querySelector('code');
     if (!code) continue;
@@ -631,6 +736,74 @@ function renderMarkdown(container, text, complete) {
     pre.replaceWith(block);
     block.append(bar,pre);
   }
+  if (window.renderMathInElement) {
+    window.renderMathInElement(container, {
+      delimiters: [
+        {left:'$$',right:'$$',display:true},
+        {left:'\\[',right:'\\]',display:true},
+        {left:'\\(',right:'\\)',display:false},
+        {left:'$',right:'$',display:false},
+      ],
+      throwOnError:false,
+      ignoredTags:['script','noscript','style','textarea','pre','code'],
+    });
+  }
+}
+
+function appendImage(body, source, alt = '') {
+  if (typeof source !== 'string') return;
+  let url;
+  try { url = new URL(source, location.href); } catch { return; }
+  if (!['http:', 'https:', 'data:'].includes(url.protocol) || (url.protocol === 'data:' && !/^data:image\/(png|jpeg|gif|webp);/i.test(url.href))) return;
+  const image = document.createElement('img');
+  image.src = source;
+  image.alt = typeof alt === 'string' ? alt : '';
+  image.loading = 'lazy';
+  image.decoding = 'async';
+  image.referrerPolicy = 'no-referrer';
+  body.append(image);
+}
+
+function appendResultImages(body, value) {
+  if (!value || typeof value !== 'object') return;
+  const content = Array.isArray(value) ? value : Array.isArray(value.content) ? value.content : [];
+  for (const part of content) {
+    if (part?.type !== 'image' && !part?.image_url && !part?.imageUrl) continue;
+    const source = part.image_url || part.imageUrl || (part.data && part.mimeType ? `data:${part.mimeType};base64,${part.data}` : null);
+    appendImage(body, source, part.alt || 'Generated image');
+  }
+}
+
+function makePreviewItem(item) {
+  const preview=document.createElement('div');preview.className='preview-item';
+  const name=document.createElement('strong');name.textContent='File preview';
+  const open=makeButton('Open',()=>openPreview(item.id));open.className='preview-link';
+  preview.append(name,open);
+  loadPreviewItem(item.id,preview);
+  return preview;
+}
+
+async function loadPreviewItem(itemId, container) {
+  if(!state.selected)return;
+  try {
+    const data=await api(`/threads/${encodeURIComponent(state.selected)}/preview?itemId=${encodeURIComponent(itemId)}`);
+    if(!container.isConnected)return;
+    if(data.mediaType?.startsWith('image/')) {
+      const image=document.createElement('img');image.src=data.url;image.alt='Generated image';image.loading='lazy';image.decoding='async';container.prepend(image);
+    } else if(data.mediaType==='text/html'&&data.kind==='file') {
+      const frame=document.createElement('iframe');frame.className='html-preview-frame';frame.title='Generated HTML preview';frame.loading='lazy';frame.sandbox='allow-scripts';frame.src=data.url;container.prepend(frame);
+    }
+  } catch { /* Keep the explicit open action if inline preview is unavailable. */ }
+}
+
+async function unarchiveThread(threadId) {
+  try {
+    await jsonPost(`/threads/${encodeURIComponent(threadId)}/unarchive`,{});
+    state.showArchived=false;
+    $('toggle-archived').title='Show archived chats';
+    await loadSidebar();
+    openThread(threadId);
+  } catch(error) {showRuntimeNote(error.message);}
 }
 
 function toolCard(title, iconName, status) {
@@ -672,6 +845,7 @@ function renderItem(item) {
   if (item.type === 'userMessage') {
     row.classList.add('user');
     const bubble=document.createElement('div'); bubble.className='user-bubble'; bubble.textContent=textInput(item); row.append(bubble);
+    appendResultImages(row,item.content);
     const command=item.command;
     if (command && ['queued','dispatching','unknown','abandoned','failed','cancelled'].includes(command.status)) {
       const meta=document.createElement('div'); meta.className='message-meta'; meta.textContent=command.status==='unknown'?'提交结果未确认':command.status==='abandoned'?'已放弃（不表示原生执行已停止）':command.status==='failed'?'提交失败':command.status==='queued'?'已排队':'正在提交';
@@ -681,7 +855,9 @@ function renderItem(item) {
     }
   } else if (item.type === 'agentMessage') {
     row.classList.add('assistant');
-    const body=document.createElement('div'); body.className='assistant-body'; renderMarkdown(body,item.text||'',!!item.completedAtMs); row.append(body);
+    const body=document.createElement('div'); body.className='assistant-body'; renderMarkdown(body,item.text||'',!!item.completedAtMs);
+    for (const image of item.images || []) appendImage(body, typeof image === 'string' ? image : image.image_url || image.url, image.alt || 'Image');
+    row.append(body);
   } else if (item.type === 'reasoning') {
     const details=document.createElement('details'); details.className='reasoning';
     const summary=document.createElement('summary'); summary.textContent='思考摘要'; details.append(summary);
@@ -690,6 +866,7 @@ function renderItem(item) {
     const {details,body}=toolCard(item.command||'命令','terminal',item.status);
     body.append(metaList([['cwd',item.cwd],['退出码',item.exitCode],['耗时',item.durationMs === null ? null : `${item.durationMs} ms`]]));
     body.append(outputBlock(item.aggregatedOutput || (item.status==='completed'?'无保存输出':'')));
+    if(item.status==='completed'&&/\.(?:html?|png|jpe?g|webp)\b/i.test(item.aggregatedOutput||''))body.append(makePreviewItem(item));
     if (item.outputDeferred) {const note=document.createElement('p'); note.className='message-meta'; note.textContent='输出已截断，完整内容需从原生历史读取'; body.append(note);}
     row.append(details);
   } else if (item.type === 'fileChange') {
@@ -700,15 +877,14 @@ function renderItem(item) {
     const {details,body}=toolCard(`${item.server} / ${item.tool}`,'blocks',item.status);
     body.append(metaList([['服务器',item.server],['环境',item.environmentId],['工具',item.tool]]));
     body.append(outputBlock(JSON.stringify(item.arguments||{},null,2)));
-    if(item.result)body.append(outputBlock(JSON.stringify(item.result,null,2)));
+    if(item.result) {
+      body.append(outputBlock(JSON.stringify(item.result,null,2)));
+      appendResultImages(body,item.result);
+    }
     if(item.error)body.append(outputBlock(JSON.stringify(item.error,null,2)));
     row.append(details);
     if(previewTarget(item)) {
-      const preview=document.createElement('div'); preview.className='preview-item';
-      const name=document.createElement('strong'); name.textContent='网页预览';
-      const origin=document.createElement('small'); origin.textContent=String(previewTarget(item));
-      const open=makeButton('打开',()=>openPreview(item.id)); open.className='preview-link';
-      preview.append(name,origin,open); row.append(preview);
+      row.append(makePreviewItem(item));
     }
   } else if (item.type === 'turnInterrupted') {
     row.className+=' message-meta';row.textContent=item.text;
@@ -1054,6 +1230,11 @@ async function createAutomation(event) {
 
 function bindUI() {
   bindSidebarResize();
+  document.addEventListener('click',event=>{if(!event.target.closest('#sidebar-menu'))closeSidebarMenu();});
+  document.addEventListener('keydown',event=>{if(event.key==='Escape')closeSidebarMenu();});
+  $('toggle-archived').addEventListener('click',()=>{state.showArchived=!state.showArchived;$('toggle-archived').title=state.showArchived?'Show active chats':'Show archived chats';loadSidebar();});
+  $('rename-cancel').addEventListener('click',()=>$('rename-dialog').close());
+  $('rename-form').addEventListener('submit',async event=>{event.preventDefault();try{await renameEntity();}catch(error){showRuntimeNote(error.message);}});
   $('home').addEventListener('click',()=>{setAutomationVisible(false);setSidebarVisible(true);if(state.threads[0])openThread(state.threads[0].id);});
   $('automation-nav').addEventListener('click',showAutomation);
   $('automation-sidebar').addEventListener('click',showAutomation);

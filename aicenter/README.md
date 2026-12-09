@@ -5,6 +5,10 @@ patch Codex core: the runtime adapter uses the public JSON-RPC handshake and
 `thread/start`, `thread/resume`, `turn/start`, `turn/steer`, `thread/read`, and
 `thread/fork` methods.
 
+The Gateway launches the `codex app-server` executable as a child process and
+connects over a loopback WebSocket JSON-RPC channel. This is the Codex App
+Server protocol, not a separate `codex-server` HTTP service.
+
 ## Run locally
 
 ```sh
@@ -66,6 +70,14 @@ completion before returning to send mode. Enter can still queue the next input.
 Native `commandExecution` items expose `aggregatedOutput` on the pinned Codex
 version, so the web card shows that combined output rather than inventing
 separate stdout and stderr streams.
+
+Completed Markdown supports tables, code, raster images, and LaTeX math through
+locally served KaTeX assets. Generated HTML and image files in a chat workspace
+have inline previews; HTML runs in a sandboxed iframe with network connections
+disabled. Project and chat menus provide rename, pin, archive, move, and branch
+actions. Project removal keeps its chats and moves them to the standalone list.
+Permanent chat or project-workspace deletion requires explicit confirmation and
+cannot be undone.
 
 ## Trusted Remote MCP
 

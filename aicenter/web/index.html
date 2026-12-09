@@ -6,9 +6,12 @@
   <meta name="theme-color" content="#f8f9f8">
   <title>AICenter</title>
   <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/static/vendor/katex/katex.min.css">
   <script defer src="/static/vendor/marked.min.js"></script>
   <script defer src="/static/vendor/purify.min.js"></script>
   <script defer src="/static/vendor/lucide.min.js"></script>
+  <script defer src="/static/vendor/katex/katex.min.js"></script>
+  <script defer src="/static/vendor/katex/auto-render.min.js"></script>
   <script defer src="/static/app.js"></script>
 </head>
 <body>
@@ -26,7 +29,7 @@
       <div class="sidebar-scroll">
         <div class="section-heading"><span>项目</span><button id="new-project" class="icon-button" type="button" title="新建项目" aria-label="新建项目"><i data-lucide="plus"></i></button></div>
         <div id="project-list" class="project-list"></div>
-        <div class="section-heading chats-heading"><span>聊天</span></div>
+        <div class="section-heading chats-heading"><span>聊天</span><button id="toggle-archived" class="icon-button" type="button" title="Show archived chats" aria-label="Show archived chats"><i data-lucide="archive"></i></button></div>
         <div id="standalone-list" class="chat-list"></div>
       </div>
       <div id="sidebar-resizer" class="sidebar-resizer" role="separator" aria-label="调整侧栏宽度" aria-orientation="vertical" aria-controls="sidebar" aria-valuemin="220" aria-valuemax="520" aria-valuenow="278" tabindex="0" title="拖动调整侧栏宽度，双击恢复默认"></div>
@@ -64,6 +67,8 @@
       </form><div id="runtime-note" class="runtime-note" hidden></div></div>
     </main>
   </div>
+  <div id="sidebar-menu" class="sidebar-menu" role="menu" hidden></div>
+  <dialog id="rename-dialog" class="project-dialog"><form id="rename-form"><h2 id="rename-heading">Rename</h2><label for="rename-input">Name</label><input id="rename-input" required maxlength="200"><div class="dialog-actions"><button id="rename-cancel" type="button">Cancel</button><button type="submit">Save</button></div></form></dialog>
   <dialog id="project-dialog" class="project-dialog"><form id="project-form"><h2>新建项目</h2><label for="project-name">项目名称</label><input id="project-name" required maxlength="80"><div class="dialog-actions"><button id="cancel-project" type="button">取消</button><button type="submit">创建</button></div></form></dialog>
   <dialog id="automation-dialog" class="project-dialog automation-dialog"><form id="automation-form"><h2>新建 Automation</h2><label for="automation-name">名称</label><input id="automation-name" required maxlength="80"><label for="automation-project">项目</label><select id="automation-project"><option value="">独立</option></select><label for="automation-trigger">触发</label><select id="automation-trigger"><option value="schedule">定时</option><option value="event">事件</option></select><div id="automation-schedule-fields"><label for="automation-cron">Cron</label><input id="automation-cron" value="0 9 * * 1-5"><label for="automation-timezone">时区</label><input id="automation-timezone" value="Asia/Shanghai"></div><div id="automation-event-fields" hidden><label for="automation-source">事件来源</label><input id="automation-source" placeholder="github"><label for="automation-pattern">事件名</label><input id="automation-pattern" placeholder="issues.opened"><label for="automation-filter">过滤条件</label><input id="automation-filter" placeholder="label == 'ready'"></div><label for="automation-action">动作</label><select id="automation-action"><option value="prompt">Prompt</option><option value="script">Script</option></select><div id="automation-prompt-fields"><label for="automation-prompt">Prompt</label><textarea id="automation-prompt" rows="4"></textarea><label for="automation-output-operation">完成后操作</label><select id="automation-output-operation"><option value="">无</option><option value="comment_issue">评论 issue</option><option value="create_pr">推分支并开 PR</option><option value="review_pr">审查 PR</option></select></div><div id="automation-script-fields" hidden><label for="automation-script">脚本</label><select id="automation-script"><option value="record_time">记录时间</option><option value="merge_guard">检查并合并 PR</option></select></div><label for="automation-profile">Profile</label><select id="automation-profile"><option value="code">code</option><option value="ops">ops</option><option value="survey">survey</option></select><label for="automation-repository">仓库</label><input id="automation-repository" placeholder="owner/repo"><label for="automation-credential">凭证引用</label><input id="automation-credential" placeholder="review"><fieldset class="automation-operation-list"><legend>允许的连接器操作</legend><label><input type="checkbox" value="comment_issue">评论 issue</label><label><input type="checkbox" value="add_label">添加标签</label><label><input type="checkbox" value="push_branch">推送分支</label><label><input type="checkbox" value="create_pr">开 PR</label><label><input type="checkbox" value="review_pr">审查 PR</label><label><input type="checkbox" value="merge_pr">合并 PR</label></fieldset><div class="dialog-actions"><button id="automation-cancel" type="button">取消</button><button type="submit">创建</button></div></form></dialog>
 </body>
