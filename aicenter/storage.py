@@ -356,7 +356,7 @@ class Registry:
         for thread in threads:
             self.delete_thread(thread["id"])
         with self._lock, self.db:
-            self.db.execute("UPDATE automations SET enabled=0,archived=1,updated_at=? WHERE project_id=?", (now(), project_id))
+            self.db.execute("UPDATE automations SET enabled=0,archived=1,project_id=NULL,updated_at=? WHERE project_id=?", (now(), project_id))
             self.db.execute("DELETE FROM projects WHERE id=?", (project_id,))
         shutil.rmtree(project_workspace, ignore_errors=True)
         self.audit("project", project_id, "deleted", {"title": project["title"], "workspace": str(project_workspace)})

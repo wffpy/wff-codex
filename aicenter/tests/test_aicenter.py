@@ -835,6 +835,18 @@ class RegistryTests(unittest.TestCase):
             self.assertIsNone(registry.get_thread(thread["id"]))
             self.assertFalse(workspace.exists())
 
+    def test_permanent_project_delete_archives_project_automations(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp);registry=Registry(root/"registry.db");supervisor=Supervisor(registry,root,"unused")
+            project=registry.create_project("Automation project")
+            manager=AutomationManager(registry,supervisor,root)
+            definition=manager.create({"name":"Project schedule","project_id":project["id"],"cron":"0 0 1 1 *","timezone":"UTC","profile":"code","action":"script","script_id":"record_time"})
+            supervisor.delete_project(project["id"])
+            archived=registry.get_automation(definition["id"])
+            self.assertFalse(archived["enabled"])
+            self.assertTrue(archived["archived"])
+            self.assertIsNone(archived["project_id"])
+
     def test_unknown_reconcile_requires_native_message_id(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

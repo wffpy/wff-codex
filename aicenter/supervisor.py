@@ -421,7 +421,8 @@ class Supervisor:
                 raise AppServerError("app-server runtime is unavailable")
             self.runtime.request("thread/delete", {"threadId": native_id})
         deleted = self.registry.delete_thread(thread_id)
-        if not thread.get("project_id"):
+        chat_workspace_root = (self.root / "workspaces" / "chats").resolve()
+        if not thread.get("project_id") and workspace.is_relative_to(chat_workspace_root):
             shutil.rmtree(workspace, ignore_errors=True)
         self.broadcast({"kind": "registry/changed"})
         return deleted or thread
@@ -440,8 +441,7 @@ class Supervisor:
             raise ConflictError("project contains an Automation chat that cannot be permanently deleted here")
         for thread in threads:
             self.delete_thread(thread["id"])
-        deleted = self.registry.remove_project(project_id)
-        shutil.rmtree(workspace, ignore_errors=True)
+        deleted = self.registry.delete_project(project_id, self.root)
         self.broadcast({"kind": "registry/changed"})
         return deleted or project
 
