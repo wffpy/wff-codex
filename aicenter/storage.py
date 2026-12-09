@@ -52,6 +52,7 @@ class Registry:
                     actor TEXT NOT NULL,
                     source TEXT NOT NULL,
                     text TEXT NOT NULL,
+                    input_images TEXT NOT NULL DEFAULT '[]',
                     thread_id TEXT,
                     profile TEXT NOT NULL,
                     approval_mode TEXT NOT NULL DEFAULT 'ask',
@@ -231,6 +232,8 @@ class Registry:
                 self.db.execute("ALTER TABLE commands ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0")
             if "approval_mode" not in command_columns:
                 self.db.execute("ALTER TABLE commands ADD COLUMN approval_mode TEXT NOT NULL DEFAULT 'ask'")
+            if "input_images" not in command_columns:
+                self.db.execute("ALTER TABLE commands ADD COLUMN input_images TEXT NOT NULL DEFAULT '[]'")
             automation_columns = {row[1] for row in self.db.execute("PRAGMA table_info(automations)").fetchall()}
             for name, sql_type in (("trigger_kind", "TEXT NOT NULL DEFAULT 'schedule'"), ("event_source", "TEXT"),
                                    ("event_pattern", "TEXT"), ("event_filter", "TEXT"),
@@ -250,12 +253,20 @@ class Registry:
                     (SELECT text FROM commands WHERE commands.thread_id = threads.id
                      ORDER BY created_at LIMIT 1), char(10), ' '), 1, 48)
                    WHERE title = 'New chat' AND EXISTS
-                    (SELECT 1 FROM commands WHERE commands.thread_id = threads.id)"""
+                    (SELECT 1 FROM commands WHERE commands.thread_id = threads.id AND trim(text) <> '')"""
             )
 
     @staticmethod
     def _row(row: sqlite3.Row | None) -> dict[str, Any] | None:
-        return dict(row) if row else None
+        if not row:
+            return None
+        value = dict(row)
+        if "input_images" in value:
+            try:
+                value["input_images"] = json.loads(value["input_images"] or "[]")
+            except json.JSONDecodeError:
+                value["input_images"] = []
+        return value
 
     def _project_workspace(self, project_id: str) -> Path:
         return Path(self.path).resolve().parent / "workspaces" / "projects" / project_id
@@ -615,14 +626,16 @@ class Registry:
         timestamp = now()
         values = {
             "id": data.get("id") or str(uuid.uuid4()), "actor": data.get("actor", "single-user"),
-            "source": data.get("source", "web"), "text": data["text"], "thread_id": data.get("thread_id"),
+            "source": data.get("source", "web"), "text": data["text"],
+            "input_images": json.dumps(data.get("input_images", []), ensure_ascii=True),
+            "thread_id": data.get("thread_id"),
             "profile": data.get("profile", "code"), "approval_mode": data.get("approval_mode", "ask"), "mode": data.get("mode", "start"),
             "expected_turn_id": data.get("expected_turn_id"), "related_command_id": data.get("related_command_id"),
             "related_voice_id": data.get("related_voice_id"), "status": data.get("status", "queued"),
             "created_at": timestamp, "updated_at": timestamp,
         }
         self._execute(
-            "INSERT INTO commands(id,actor,source,text,thread_id,profile,approval_mode,mode,expected_turn_id,related_command_id,related_voice_id,status,created_at,updated_at) VALUES(:id,:actor,:source,:text,:thread_id,:profile,:approval_mode,:mode,:expected_turn_id,:related_command_id,:related_voice_id,:status,:created_at,:updated_at)", values,
+            "INSERT INTO commands(id,actor,source,text,input_images,thread_id,profile,approval_mode,mode,expected_turn_id,related_command_id,related_voice_id,status,created_at,updated_at) VALUES(:id,:actor,:source,:text,:input_images,:thread_id,:profile,:approval_mode,:mode,:expected_turn_id,:related_command_id,:related_voice_id,:status,:created_at,:updated_at)", values,
         )
         self.audit("command", values["id"], "created", values)
         return self.get_command(values["id"])  # type: ignore[return-value]
@@ -666,11 +679,11 @@ class Registry:
         return command  # type: ignore[return-value]
 
     def queue(self, limit: int = 100) -> list[dict[str, Any]]:
-        return [dict(row) for row in self.db.execute("SELECT * FROM commands WHERE status IN ('queued','reconcile') ORDER BY created_at LIMIT ?", (limit,)).fetchall()]
+        return [self._row(row) for row in self.db.execute("SELECT * FROM commands WHERE status IN ('queued','reconcile') ORDER BY created_at LIMIT ?", (limit,)).fetchall()]  # type: ignore[misc]
 
     def commands_for_thread(self, thread_id: str) -> list[dict[str, Any]]:
         rows = self.db.execute("SELECT * FROM commands WHERE thread_id=? ORDER BY created_at DESC", (thread_id,)).fetchall()
-        return [dict(row) for row in rows]
+        return [self._row(row) for row in rows]  # type: ignore[misc]
 
     def history_for_thread(self, thread_id: str) -> list[dict[str, Any]]:
         return self.commands_for_thread(thread_id)[::-1]

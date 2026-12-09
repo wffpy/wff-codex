@@ -1,5 +1,14 @@
 # AICenter Implementation Log
 
+## 2026-12-09: attach screenshots to web chat input
+
+- Added image selection, clipboard paste, and drag-and-drop to the web composer,
+  with removable previews and support for PNG, JPEG, and WebP attachments.
+- The Gateway validates image signatures and size/count limits, stores uploads
+  under the chat workspace, and persists attachment metadata with each Command.
+- Codex app-server turns now receive workspace-backed `localImage` inputs; image
+  references remain visible in queued messages and after chat reload.
+
 ## 2026-12-09: resolve relative Markdown images inside chat workspaces
 
 - Markdown image paths such as `![plot](cosine_plot.png)` now resolve through

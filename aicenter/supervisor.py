@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import json
 import shutil
@@ -15,6 +17,15 @@ from .app_server import AppServerError, Runtime
 from .app_server import AppServerTimeout
 from .app_server import AppServerRpcError
 from .profiles import get_approval_mode, get_profile
+
+MAX_INPUT_IMAGES = 4
+MAX_INPUT_IMAGE_BYTES = 6 * 1024 * 1024
+MAX_INPUT_IMAGES_BYTES = 16 * 1024 * 1024
+IMAGE_FORMATS = {
+    "image/png": (".png", b"\x89PNG\r\n\x1a\n"),
+    "image/jpeg": (".jpg", b"\xff\xd8\xff"),
+    "image/webp": (".webp", b"RIFF"),
+}
 
 
 class ConflictError(ValueError):
@@ -74,7 +85,12 @@ class Supervisor:
         return updated  # type: ignore[return-value]
 
     def submit(self, payload: dict[str, Any], *, internal: bool = False) -> dict[str, Any]:
-        command_id = payload.get("id")
+        text = str(payload.get("text", "")).strip()
+        images = self._decode_input_images(payload.get("images", []))
+        if not text and not images:
+            raise ValueError("text or at least one image is required")
+        command_id = payload.get("id") or str(uuid.uuid4())
+        payload = {**payload, "id": command_id, "text": text}
         if command_id:
             existing = self.registry.find_command(command_id)
             if existing:
@@ -84,12 +100,11 @@ class Supervisor:
                 frozen = ("text", "mode", "expected_turn_id", "related_command_id", "related_voice_id", "approval_mode")
                 project = self.registry.get_thread(existing["thread_id"])
                 expected_values = {"mode": "start", "approval_mode": existing.get("approval_mode", "ask")}
-                if any(existing[key] != payload.get(key, expected_values.get(key)) for key in frozen) or (payload.get("thread_id") is not None and existing["thread_id"] != payload["thread_id"]) or (payload.get("profile") is not None and existing["profile"] != payload["profile"]) or (payload.get("project_id") is not None and project["project_id"] != payload["project_id"]):
+                existing_hashes = [item.get("sha256") for item in existing.get("input_images", [])]
+                incoming_hashes = [item["sha256"] for item in images]
+                if any(existing[key] != payload.get(key, expected_values.get(key)) for key in frozen) or existing_hashes != incoming_hashes or (payload.get("thread_id") is not None and existing["thread_id"] != payload["thread_id"]) or (payload.get("profile") is not None and existing["profile"] != payload["profile"]) or (payload.get("project_id") is not None and project["project_id"] != payload["project_id"]):
                     raise ConflictError("command id already exists with different frozen content")
                 return existing
-        text = str(payload.get("text", "")).strip()
-        if not text:
-            raise ValueError("text is required")
         thread_id = payload.get("thread_id")
         existing_thread = self.registry.get_thread(thread_id) if thread_id else None
         if thread_id and not existing_thread:
@@ -112,7 +127,7 @@ class Supervisor:
                 raise ValueError("project not found")
             workspace = project["workspace"] if project else str(self.root / "workspaces" / "chats" / thread_id)
             Path(workspace).mkdir(parents=True, exist_ok=True)
-            title = text[:48].replace("\n", " ").strip() or "New chat"
+            title = text[:48].replace("\n", " ").strip() or "图片消息"
             self.registry.create_thread(workspace, profile.name, thread_id=thread_id, title=title, project_id=project_id, approval_mode=approval_mode)
             self.broadcast({"kind": "registry/changed"})
         else:
@@ -122,14 +137,91 @@ class Supervisor:
             if project_id and project_id != existing_thread["project_id"]:
                 raise ValueError("chat project cannot be changed after creation")
             if existing_thread and existing_thread["title"] == "New chat":
-                self.registry.update_thread(thread_id, title=text[:48].replace("\n", " ").strip() or "New chat")
+                self.registry.update_thread(thread_id, title=text[:48].replace("\n", " ").strip() or "图片消息")
             if not internal and existing_thread.get("approval_mode", "ask") != approval_mode:
                 self.registry.update_thread(thread_id, approval_mode=approval_mode)
-        command = self.registry.create_command({**payload, "actor": "automation" if internal else "single-user",
-                                                "source": "automation" if internal else payload.get("source", "web"),
-                                                "profile": profile.name, "approval_mode": approval_mode, "thread_id": thread_id})
+        workspace = Path(self.registry.get_thread(thread_id)["workspace"])
+        input_images = self._save_input_images(workspace, images)
+        command_payload = {key: value for key, value in payload.items() if key != "images"}
+        try:
+            command = self.registry.create_command({**command_payload, "input_images": input_images,
+                                                    "actor": "automation" if internal else "single-user",
+                                                    "source": "automation" if internal else payload.get("source", "web"),
+                                                    "profile": profile.name, "approval_mode": approval_mode, "thread_id": thread_id})
+        except Exception:
+            for image in input_images:
+                try:
+                    (workspace / image["path"]).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
         self._dispatch_async(command["id"])
         return self.registry.get_command(command["id"])  # type: ignore[return-value]
+
+    @staticmethod
+    def _decode_input_images(images: Any) -> list[dict[str, Any]]:
+        if images is None:
+            return []
+        if not isinstance(images, list) or len(images) > MAX_INPUT_IMAGES:
+            raise ValueError(f"attach no more than {MAX_INPUT_IMAGES} images")
+        decoded: list[dict[str, Any]] = []
+        total_bytes = 0
+        for image in images:
+            if not isinstance(image, dict):
+                raise ValueError("each image attachment must be an object")
+            mime_type = image.get("mime_type")
+            encoded = image.get("data")
+            if mime_type not in IMAGE_FORMATS or not isinstance(encoded, str):
+                raise ValueError("images must be PNG, JPEG, or WebP files")
+            try:
+                content = base64.b64decode(encoded, validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise ValueError("an image attachment contains invalid base64 data") from exc
+            extension, signature = IMAGE_FORMATS[mime_type]
+            if not content or len(content) > MAX_INPUT_IMAGE_BYTES or not content.startswith(signature):
+                raise ValueError("an image is empty, too large, or does not match its file type")
+            if mime_type == "image/webp" and content[8:12] != b"WEBP":
+                raise ValueError("an image does not match its declared WebP type")
+            total_bytes += len(content)
+            if total_bytes > MAX_INPUT_IMAGES_BYTES:
+                raise ValueError("combined image attachments exceed 16 MiB")
+            name = str(image.get("name") or f"image{extension}").replace("\\", "/").split("/")[-1][:120]
+            decoded.append({"name": name, "mime_type": mime_type, "extension": extension,
+                            "bytes": content, "sha256": hashlib.sha256(content).hexdigest()})
+        return decoded
+
+    @staticmethod
+    def _save_input_images(workspace: Path, images: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not images:
+            return []
+        directory = workspace / "attachments"
+        directory.mkdir(parents=True, exist_ok=True)
+        saved = []
+        try:
+            for image in images:
+                filename = f"{uuid.uuid4().hex}{image['extension']}"
+                path = directory / filename
+                path.write_bytes(image["bytes"])
+                saved.append({"path": f"attachments/{filename}", "name": image["name"],
+                              "mime_type": image["mime_type"], "sha256": image["sha256"]})
+        except Exception:
+            for image in saved:
+                (workspace / image["path"]).unlink(missing_ok=True)
+            raise
+        return saved
+
+    @staticmethod
+    def _turn_input(command: dict[str, Any], thread: dict[str, Any]) -> list[dict[str, Any]]:
+        inputs = []
+        if command.get("text"):
+            inputs.append({"type": "text", "text": command["text"]})
+        workspace = Path(thread["workspace"]).resolve()
+        for image in command.get("input_images", []):
+            path = (workspace / image["path"]).resolve()
+            if not path.is_relative_to(workspace) or not path.is_file():
+                raise AppServerError("an attached image is missing from this chat workspace")
+            inputs.append({"type": "localImage", "path": str(path)})
+        return inputs
 
     def _dispatch_async(self, command_id: str) -> None:
         threading.Thread(target=self.dispatch, args=(command_id,), daemon=True).start()
@@ -173,12 +265,15 @@ class Supervisor:
         if not self.registry.claim_command_dispatch(command_id):
             return
         self.registry.update_thread(thread["id"], status="running")
+        turn_input = self._turn_input(command, thread)
         if command["mode"] == "steer":
-            params = {"threadId": native_thread_id, "expectedTurnId": command["expected_turn_id"], "input": [{"type": "text", "text": command["text"]}], "clientUserMessageId": command["id"]}
+            params = {"threadId": native_thread_id, "expectedTurnId": command["expected_turn_id"], "input": turn_input, "clientUserMessageId": command["id"]}
             response = self.runtime.request("turn/steer", params)
             native_turn_id = response.get("turnId")
         else:
-            params = profile.turn_params(native_thread_id, command["text"], thread["workspace"], command.get("approval_mode", "ask"))
+            text = command["text"] or "Please inspect the attached image."
+            params = profile.turn_params(native_thread_id, text, thread["workspace"], command.get("approval_mode", "ask"))
+            params["input"] = turn_input
             params["clientUserMessageId"] = command["id"]
             response = self.runtime.request("turn/start", params)
             native_turn_id = response.get("turn", {}).get("id") or response.get("turnId")

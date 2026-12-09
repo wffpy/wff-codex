@@ -61,10 +61,12 @@
         <button id="scroll-to-bottom" class="scroll-to-bottom" type="button" title="回到最新消息" aria-label="回到最新消息" hidden><i data-lucide="arrow-down"></i></button>
       </div>
       <div class="composer-area"><form id="composer" class="composer">
+        <div id="image-attachments" class="image-attachments" hidden></div>
         <textarea id="message-input" rows="2" placeholder="Work with Codex" aria-label="Message"></textarea>
+        <input id="image-input" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden>
         <div class="composer-bottom">
           <div class="composer-options"><label for="profile">Profile</label><select id="profile" aria-label="Profile" title="Code: workspace read/write and shell commands. Ops: registered remote hosts. Survey: read-only workspace."><option value="code">Code</option><option value="ops">Ops</option><option value="survey">Survey</option></select><select id="approval-mode" aria-label="Approval mode" title="Approval mode"><option value="ask">Ask for approval</option><option value="approve">Approve for me</option><option value="full">Full access</option></select></div>
-          <div class="composer-actions"><button id="steer" class="icon-button" type="button" title="Add to active turn" aria-label="Add to active turn" disabled><i data-lucide="corner-up-right"></i></button><button id="send" class="send-button" type="submit" title="Send" aria-label="Send"><i data-lucide="arrow-up"></i></button></div>
+          <div class="composer-actions"><button id="attach-images" class="icon-button" type="button" title="Attach images" aria-label="Attach images"><i data-lucide="image"></i></button><button id="steer" class="icon-button" type="button" title="Add to active turn" aria-label="Add to active turn" disabled><i data-lucide="corner-up-right"></i></button><button id="send" class="send-button" type="submit" title="Send" aria-label="Send"><i data-lucide="arrow-up"></i></button></div>
         </div>
       </form><div id="runtime-note" class="runtime-note" hidden></div></div>
     </main>

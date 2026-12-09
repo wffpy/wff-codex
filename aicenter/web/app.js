@@ -54,6 +54,75 @@ const state = {
   visitIndex: Number(sessionStorage.getItem('aicenter.visitIndex') || -1),
 };
 
+const MAX_COMPOSER_IMAGES = 4;
+const MAX_COMPOSER_IMAGE_BYTES = 6 * 1024 * 1024;
+const MAX_COMPOSER_IMAGES_BYTES = 16 * 1024 * 1024;
+const IMAGE_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+let draftImages = [];
+
+function readImageData(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error(`Could not read ${file.name || 'image'}.`));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function addImageFiles(files) {
+  let totalBytes = draftImages.reduce((sum, image) => sum + image.size, 0);
+  const remainingCount = MAX_COMPOSER_IMAGES - draftImages.length;
+  const accepted = [];
+  for (const file of files) {
+    if (accepted.length >= remainingCount) {
+      showRuntimeNote(`Attach up to ${MAX_COMPOSER_IMAGES} images.`);
+      break;
+    }
+    if (!IMAGE_MIME_TYPES.has(file.type)) {
+      showRuntimeNote('Use PNG, JPEG, or WebP images.');
+      continue;
+    }
+    if (!file.size || file.size > MAX_COMPOSER_IMAGE_BYTES || totalBytes + file.size > MAX_COMPOSER_IMAGES_BYTES) {
+      showRuntimeNote('Each image must be 6 MiB or smaller; total attachments must be 16 MiB or smaller.');
+      continue;
+    }
+    try {
+      const dataURL = await readImageData(file);
+      accepted.push({id: crypto.randomUUID(), name: file.name || 'image', mime_type: file.type, size: file.size, dataURL});
+      totalBytes += file.size;
+    } catch (error) {
+      showRuntimeNote(error.message);
+    }
+  }
+  draftImages.push(...accepted);
+  renderImageAttachments();
+}
+
+function renderImageAttachments() {
+  const strip = $('image-attachments');
+  strip.replaceChildren();
+  strip.hidden = draftImages.length === 0;
+  for (const image of draftImages) {
+    const item = document.createElement('div');
+    item.className = 'image-attachment';
+    const preview = document.createElement('img');
+    preview.src = image.dataURL;
+    preview.alt = image.name;
+    preview.title = image.name;
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.title = 'Remove image';
+    remove.setAttribute('aria-label', `Remove ${image.name}`);
+    remove.append(icon('x'));
+    remove.addEventListener('click', () => {
+      draftImages = draftImages.filter(value => value.id !== image.id);
+      renderImageAttachments();
+    });
+    item.append(preview, remove);
+    strip.append(item);
+  }
+}
+
 async function api(path, options = {}) {
   const response = await fetch(API + path, options);
   const data = await response.json();
@@ -525,7 +594,9 @@ function updateCommand(command) {
   const previous = state.commands[index];
   if (previous.updated_at && command.updated_at && previous.updated_at > command.updated_at) return;
   if (['failed','unknown','abandoned','submitted','cancelled'].includes(previous.status) && ['queued','dispatching'].includes(command.status)) return;
-  state.commands[index] = {...previous, ...command};
+  const updated = {...previous, ...command};
+  if (command.input_images) delete updated.preview_images;
+  state.commands[index] = updated;
 }
 
 function ingestEvent(event) {
@@ -652,11 +723,30 @@ function itemOrder(item) {
 }
 
 function timelineItems() {
-  const items = [...state.items.values()];
+  const commandById = new Map(state.commands.map(command => [command.id, command]));
+  const items = [...state.items.values()].map(item => {
+    if (item.type !== 'userMessage' || !item.clientId) return item;
+    const command = commandById.get(item.clientId);
+    if (!command?.input_images?.length) return item;
+    const hasImage = (item.content || []).some(part =>
+      ['image','inputimage','input_image','localimage'].includes(String(part?.type || '').toLowerCase())
+      || part?.image_url || part?.imageUrl || part?.url || part?.src || part?.path
+    );
+    if (hasImage) return item;
+    return {...item, content:[...(item.content || []), ...command.input_images.map(image => ({type:'localImage',path:image.path,alt:image.name}))]};
+  });
   const nativeClientIds = new Set(items.filter(item => item.type === 'userMessage').map(item => item.clientId));
   for (const command of state.commands) {
     if (!nativeClientIds.has(command.id)) {
-      items.push({id:`command-${command.id}`,type:'userMessage',content:[{type:'text',text:command.text}],command,_time:command.created_at*1000});
+      const content = command.text ? [{type:'text',text:command.text}] : [];
+      const images = command.preview_images || (command.input_images || []).map(image => ({
+        name: image.name,
+        url: workspaceAssetURL(image.path),
+      }));
+      for (const image of images) {
+        if (image.preview || image.url) content.push({type:'image',url:image.preview || image.url,alt:image.name || 'Attached image'});
+      }
+      items.push({id:`command-${command.id}`,type:'userMessage',content,command,_time:command.created_at*1000});
     }
   }
   return items.sort((a,b) => itemOrder(a)-itemOrder(b) || String(a.id).localeCompare(String(b.id)));
@@ -821,8 +911,8 @@ function appendResultImages(body, value) {
   if (!value || typeof value !== 'object') return;
   const content = Array.isArray(value) ? value : Array.isArray(value.content) ? value.content : [];
   for (const part of content) {
-    if (part?.type !== 'image' && !part?.image_url && !part?.imageUrl) continue;
-    const source = part.image_url || part.imageUrl || (part.data && part.mimeType ? `data:${part.mimeType};base64,${part.data}` : null);
+    if (!['image','inputimage','input_image','localimage'].includes(String(part?.type || '').toLowerCase()) && !part?.image_url && !part?.imageUrl && !part?.url && !part?.src) continue;
+    const source = part.image_url || part.imageUrl || part.url || part.src || (part.path ? workspaceAssetURL(part.path) : null) || (part.data && (part.mimeType || part.mime_type) ? `data:${part.mimeType || part.mime_type};base64,${part.data}` : null);
     appendImage(body, source, part.alt || 'Generated image');
   }
 }
@@ -897,7 +987,8 @@ function renderItem(item) {
   row.dataset.itemId=item.id;
   if (item.type === 'userMessage') {
     row.classList.add('user');
-    const bubble=document.createElement('div'); bubble.className='user-bubble'; bubble.textContent=textInput(item); row.append(bubble);
+    const messageText=textInput(item);
+    if(messageText){const bubble=document.createElement('div'); bubble.className='user-bubble'; bubble.textContent=messageText; row.append(bubble);}
     appendResultImages(row,item.content);
     const command=item.command;
     if (command && ['queued','dispatching','unknown','abandoned','failed','cancelled'].includes(command.status)) {
@@ -1144,9 +1235,11 @@ async function submitCommand(mode='start') {
   if(!state.runtime)return;
   if(currentSubmission())return;
   const text=$('message-input').value.trim();
-  if(!text)return;
+  if(!text&&!draftImages.length)return;
   if(mode==='steer'&&!state.activeTurnId)return;
   const payload={id:crypto.randomUUID(),text,profile:$('profile').value,approval_mode:$('approval-mode').value,source:'web',mode};
+  const submittedImages=draftImages;
+  if(submittedImages.length)payload.images=submittedImages.map(({name,mime_type,dataURL})=>({name,mime_type,data:dataURL.split(',',2)[1]}));
   if(state.selected)payload.thread_id=state.selected;
   else if(state.draftProject)payload.project_id=state.draftProject;
   if(mode==='steer')payload.expected_turn_id=state.activeTurnId;
@@ -1154,7 +1247,9 @@ async function submitCommand(mode='start') {
   const submission={id:payload.id,generation};
   state.submission=submission;
   $('message-input').value='';
-  state.commands.push({id:payload.id,text,status:'queued',created_at:Date.now()/1000});
+  state.commands.push({id:payload.id,text,preview_images:submittedImages.map(image=>({name:image.name,preview:image.dataURL})),status:'queued',created_at:Date.now()/1000});
+  draftImages=[];
+  renderImageAttachments();
   renderTimeline();
   updateSendButton();
   try {
@@ -1167,9 +1262,9 @@ async function submitCommand(mode='start') {
     renderTimeline();
   } catch(error) {
     if(generation!==state.viewGeneration)return;
+    if(!draftImages.length){$('message-input').value=text;draftImages=submittedImages;renderImageAttachments();}
     showRuntimeNote(error.message);
-    const command=state.commands.find(value=>value.id===payload.id);
-    if(command)command.status='failed';
+    state.commands=state.commands.filter(value=>value.id!==payload.id);
     renderTimeline();
   } finally {
     if(state.submission===submission)state.submission=null;
@@ -1287,6 +1382,32 @@ async function createAutomation(event) {
 
 function bindUI() {
   bindSidebarResize();
+  $('attach-images').addEventListener('click',()=> $('image-input').click());
+  $('image-input').addEventListener('change',event=>{
+    addImageFiles([...event.target.files]);
+    event.target.value='';
+  });
+  $('message-input').addEventListener('paste',event=>{
+    const files=[...event.clipboardData.items].filter(item=>item.kind==='file').map(item=>item.getAsFile()).filter(Boolean);
+    if(!files.length)return;
+    event.preventDefault();
+    addImageFiles(files);
+  });
+  $('composer').addEventListener('dragover',event=>{
+    if(![...(event.dataTransfer?.items||[])].some(item=>item.kind==='file'))return;
+    event.preventDefault();
+    $('composer').classList.add('drag-over');
+  });
+  $('composer').addEventListener('dragleave',event=>{
+    if(!event.relatedTarget||!$('composer').contains(event.relatedTarget))$('composer').classList.remove('drag-over');
+  });
+  $('composer').addEventListener('drop',event=>{
+    const files=[...(event.dataTransfer?.files||[])];
+    if(!files.length)return;
+    event.preventDefault();
+    $('composer').classList.remove('drag-over');
+    addImageFiles(files);
+  });
   document.addEventListener('click',event=>{if(!event.target.closest('#sidebar-menu'))closeSidebarMenu();});
   document.addEventListener('keydown',event=>{if(event.key==='Escape')closeSidebarMenu();});
   $('toggle-archived').addEventListener('click',()=>{state.showArchived=!state.showArchived;$('toggle-archived').title=state.showArchived?'Show active chats':'Show archived chats';loadSidebar();});

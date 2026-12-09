@@ -30,6 +30,13 @@ from .storage import Registry
 from .supervisor import ConflictError, Supervisor
 from .webhooks import MAX_BODY, WebhookVerifier
 
+MAX_JSON_BODY = 2 * 1024 * 1024
+MAX_COMMAND_BODY = 24 * 1024 * 1024
+
+
+class RequestBodyTooLarge(Exception):
+    pass
+
 
 class EventHub:
     def __init__(self):
@@ -185,8 +192,10 @@ class Gateway:
                 self.end_headers()
                 self.wfile.write(encoded)
 
-            def _body(self) -> dict[str, Any]:
+            def _body(self, max_bytes: int = MAX_JSON_BODY) -> dict[str, Any]:
                 length = int(self.headers.get("Content-Length", "0"))
+                if length < 0 or length > max_bytes:
+                    raise RequestBodyTooLarge
                 return json.loads(self.rfile.read(length) or b"{}")
 
             def _workspace_preview_csp(self) -> str:
@@ -423,8 +432,9 @@ class Gateway:
                         self._json(202, {"source": source, "externalId": external_id,
                                          "runs": [{"id": run["id"], "status": run["status"]} for run in runs]})
                         return
-                    body = self._body()
-                    if self.path in ("/api/v1/commands", "/commands"):
+                    path = urlsplit(self.path).path
+                    body = self._body(MAX_COMMAND_BODY if path in {"/api/v1/commands", "/commands"} else MAX_JSON_BODY)
+                    if path in ("/api/v1/commands", "/commands"):
                         result = gateway.supervisor.submit(body)
                         self._json(202, result)
                         return
@@ -548,6 +558,8 @@ class Gateway:
                         self._json(202, result)
                         return
                     self._json(404, {"error": "not found"})
+                except RequestBodyTooLarge:
+                    self._json(413, {"error": "request body is too large"}, close=True)
                 except ConflictError as exc:
                     self._json(409, {"error": str(exc)})
                 except (ValueError, KeyError, json.JSONDecodeError) as exc:
@@ -587,6 +599,8 @@ class Gateway:
                         self._json(200, thread)
                         return
                     self._json(404, {"error": "not found"})
+                except RequestBodyTooLarge:
+                    self._json(413, {"error": "request body is too large"}, close=True)
                 except ConflictError as exc:
                     self._json(409, {"error": str(exc)})
                 except (ValueError, KeyError, json.JSONDecodeError) as exc:
