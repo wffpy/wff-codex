@@ -57,8 +57,14 @@ const state = {
 const MAX_COMPOSER_IMAGES = 4;
 const MAX_COMPOSER_IMAGE_BYTES = 6 * 1024 * 1024;
 const MAX_COMPOSER_IMAGES_BYTES = 16 * 1024 * 1024;
+const MAX_COMPOSER_FILES = 20;
+const MAX_COMPOSER_FILE_BYTES = 8 * 1024 * 1024;
+const MAX_COMPOSER_FILES_BYTES = 16 * 1024 * 1024;
 const IMAGE_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
 let draftImages = [];
+let draftFiles = [];
+let taskMode = null;
+let draftPlanMode = false;
 
 function readImageData(file) {
   return new Promise((resolve, reject) => {
@@ -119,6 +125,64 @@ function renderImageAttachments() {
       renderImageAttachments();
     });
     item.append(preview, remove);
+    strip.append(item);
+  }
+}
+
+async function addFiles(files, folderUpload = false) {
+  const images = files.filter(file => IMAGE_MIME_TYPES.has(file.type));
+  const otherFiles = files.filter(file => !IMAGE_MIME_TYPES.has(file.type));
+  if (images.length) await addImageFiles(images);
+  let totalBytes = draftFiles.reduce((sum, file) => sum + file.size, 0);
+  const remainingCount = MAX_COMPOSER_FILES - draftFiles.length;
+  const accepted = [];
+  for (const file of otherFiles) {
+    if (accepted.length >= remainingCount) {
+      showRuntimeNote(`Attach up to ${MAX_COMPOSER_FILES} files.`);
+      break;
+    }
+    if (file.type.startsWith('image/')) {
+      showRuntimeNote('Use PNG, JPEG, or WebP images.');
+      continue;
+    }
+    if (!file.size || file.size > MAX_COMPOSER_FILE_BYTES || totalBytes + file.size > MAX_COMPOSER_FILES_BYTES) {
+      showRuntimeNote('Each file must be 8 MiB or smaller; total files must be 16 MiB or smaller.');
+      continue;
+    }
+    try {
+      const dataURL = await readImageData(file);
+      const relativePath = folderUpload && file.webkitRelativePath ? file.webkitRelativePath : file.name;
+      accepted.push({id:crypto.randomUUID(),name:file.name || 'file',relative_path:relativePath,mime_type:file.type || 'application/octet-stream',size:file.size,dataURL});
+      totalBytes += file.size;
+    } catch (error) {
+      showRuntimeNote(error.message);
+    }
+  }
+  draftFiles.push(...accepted);
+  renderFileAttachments();
+}
+
+function renderFileAttachments() {
+  const strip = $('file-attachments');
+  strip.replaceChildren();
+  strip.hidden = draftFiles.length === 0;
+  for (const file of draftFiles) {
+    const item = document.createElement('div');
+    item.className = 'file-attachment';
+    item.title = file.relative_path;
+    item.append(icon('file-text'));
+    const name = document.createElement('span');
+    name.textContent = file.name;
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.title = 'Remove file';
+    remove.setAttribute('aria-label', `Remove ${file.name}`);
+    remove.append(icon('x'));
+    remove.addEventListener('click', () => {
+      draftFiles = draftFiles.filter(value => value.id !== file.id);
+      renderFileAttachments();
+    });
+    item.append(name, remove);
     strip.append(item);
   }
 }
@@ -448,6 +512,7 @@ function setTitle() {
   $('approval-mode').title = APPROVAL_DESCRIPTIONS[$('approval-mode').value];
   $('approval-mode').setAttribute('aria-description', APPROVAL_DESCRIPTIONS[$('approval-mode').value]);
   $('steer').disabled = !state.runtime || !state.activeTurnId;
+  renderComposerModes();
   updateSendButton();
 }
 
@@ -541,6 +606,14 @@ function openDraft(projectId = null, visit = true) {
   state.activeTurnId = null;
   state.items.clear();
   state.commands = [];
+  draftImages = [];
+  draftFiles = [];
+  taskMode = null;
+  draftPlanMode = false;
+  closeAddMenu();
+  renderImageAttachments();
+  renderFileAttachments();
+  renderComposerModes();
   state.lastSeq = 0;
   state.cursor = null;
   localStorage.removeItem('aicenter.thread');
@@ -565,6 +638,7 @@ async function loadSidebar() {
     state.projects = projects.data || [];
     state.threads = threads.data || [];
     if (state.selected) state.thread = state.threads.find(thread => thread.id === state.selected) || state.thread;
+    renderComposerModes();
     setTitle();
     renderSidebar();
   } catch (error) {
@@ -596,6 +670,7 @@ function updateCommand(command) {
   if (['failed','unknown','abandoned','submitted','cancelled'].includes(previous.status) && ['queued','dispatching'].includes(command.status)) return;
   const updated = {...previous, ...command};
   if (command.input_images) delete updated.preview_images;
+  if (command.input_files) delete updated.preview_files;
   state.commands[index] = updated;
 }
 
@@ -651,6 +726,8 @@ async function openThread(threadId, visit = true) {
   state.viewGeneration++;
   if (state.selected !== threadId) rememberScroll();
   state.selected = threadId;
+  state.thread = state.threads.find(thread => thread.id === threadId) || null;
+  renderComposerModes();
   localStorage.setItem('aicenter.thread', threadId);
   state.items.clear();
   state.commands = [];
@@ -727,13 +804,15 @@ function timelineItems() {
   const items = [...state.items.values()].map(item => {
     if (item.type !== 'userMessage' || !item.clientId) return item;
     const command = commandById.get(item.clientId);
-    if (!command?.input_images?.length) return item;
+    if (!command || (!command.input_images?.length && !command.input_files?.length)) return item;
     const hasImage = (item.content || []).some(part =>
       ['image','inputimage','input_image','localimage'].includes(String(part?.type || '').toLowerCase())
       || part?.image_url || part?.imageUrl || part?.url || part?.src || part?.path
     );
-    if (hasImage) return item;
-    return {...item, content:[...(item.content || []), ...command.input_images.map(image => ({type:'localImage',path:image.path,alt:image.name}))]};
+    const content = [...(item.content || [])];
+    if (!hasImage) content.push(...(command.input_images || []).map(image => ({type:'localImage',path:image.path,alt:image.name})));
+    const attachments = command.preview_files || (command.input_files || []).map(file => ({name:file.name,path:file.path}));
+    return {...item, content, attachments};
   });
   const nativeClientIds = new Set(items.filter(item => item.type === 'userMessage').map(item => item.clientId));
   for (const command of state.commands) {
@@ -743,10 +822,11 @@ function timelineItems() {
         name: image.name,
         url: workspaceAssetURL(image.path),
       }));
+      const attachments = command.preview_files || (command.input_files || []).map(file => ({name:file.name,path:file.path}));
       for (const image of images) {
         if (image.preview || image.url) content.push({type:'image',url:image.preview || image.url,alt:image.name || 'Attached image'});
       }
-      items.push({id:`command-${command.id}`,type:'userMessage',content,command,_time:command.created_at*1000});
+      items.push({id:`command-${command.id}`,type:'userMessage',content,attachments,command,_time:command.created_at*1000});
     }
   }
   return items.sort((a,b) => itemOrder(a)-itemOrder(b) || String(a.id).localeCompare(String(b.id)));
@@ -763,6 +843,63 @@ function makeButton(label, onClick, primary = false) {
   if (primary) button.className = 'primary';
   button.addEventListener('click', onClick);
   return button;
+}
+
+const TASK_MODE_LABELS = {
+  documents: 'Documents',
+  pdf: 'PDF',
+  spreadsheets: 'Spreadsheets',
+};
+
+function renderComposerModes() {
+  const planMode = state.thread ? !!state.thread.plan_mode : draftPlanMode;
+  $('plan-mode-action').setAttribute('aria-pressed', String(planMode));
+  $('plan-mode-detail').textContent = planMode ? 'Turn plan mode off' : 'Turn plan mode on';
+  $('goal-action').disabled = !state.selected;
+  $('record-skill-action').disabled = !state.selected;
+  const badge = $('task-mode-badge');
+  badge.hidden = !taskMode;
+  badge.querySelector('span').textContent = taskMode ? `${TASK_MODE_LABELS[taskMode]} task` : '';
+}
+
+function closeAddMenu() {
+  $('add-menu').hidden = true;
+  $('add-menu-button').setAttribute('aria-expanded', 'false');
+}
+
+async function openGoalDialog() {
+  closeAddMenu();
+  if (!state.selected) {
+    showRuntimeNote('Start a chat before setting a goal.');
+    return;
+  }
+  try {
+    const result = await api(`/threads/${encodeURIComponent(state.selected)}/goal`);
+    $('goal-objective').value = result.goal?.objective || '';
+    $('goal-clear').hidden = !result.goal;
+    $('goal-dialog').showModal();
+  } catch (error) { showRuntimeNote(error.message); }
+}
+
+function setTaskMode(mode) {
+  taskMode = mode;
+  closeAddMenu();
+  renderComposerModes();
+  $('message-input').focus();
+}
+
+function openSketch() {
+  closeAddMenu();
+  const canvas = $('sketch-canvas');
+  const context = canvas.getContext('2d');
+  context.fillStyle = '#ffffff';
+  context.fillRect(0, 0, canvas.width, canvas.height);
+  $('sketch-dialog').showModal();
+}
+
+function canvasPoint(canvas, event) {
+  const rect = canvas.getBoundingClientRect();
+  return [(event.clientX - rect.left) * canvas.width / rect.width, (event.clientY - rect.top) * canvas.height / rect.height];
 }
 
 function makeUnknownActions(command) {
@@ -917,6 +1054,28 @@ function appendResultImages(body, value) {
   }
 }
 
+function appendFileAttachments(body, files) {
+  if (!Array.isArray(files) || !files.length) return;
+  const row = document.createElement('div');
+  row.className = 'message-attachments';
+  for (const file of files) {
+    const url = file.url || workspaceAssetURL(file.path);
+    if (!url) continue;
+    const link = document.createElement('a');
+    link.className = 'message-file';
+    link.href = url;
+    link.download = file.name || '';
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.append(icon('file-text'));
+    const name = document.createElement('span');
+    name.textContent = file.name || 'Attached file';
+    link.append(name);
+    row.append(link);
+  }
+  if (row.childElementCount) body.append(row);
+}
+
 function makePreviewItem(item) {
   const preview=document.createElement('div');preview.className='preview-item';
   const name=document.createElement('strong');name.textContent='File preview';
@@ -990,6 +1149,7 @@ function renderItem(item) {
     const messageText=textInput(item);
     if(messageText){const bubble=document.createElement('div'); bubble.className='user-bubble'; bubble.textContent=messageText; row.append(bubble);}
     appendResultImages(row,item.content);
+    appendFileAttachments(row,item.attachments);
     const command=item.command;
     if (command && ['queued','dispatching','unknown','abandoned','failed','cancelled'].includes(command.status)) {
       const meta=document.createElement('div'); meta.className='message-meta'; meta.textContent=command.status==='unknown'?'提交结果未确认':command.status==='abandoned'?'已放弃（不表示原生执行已停止）':command.status==='failed'?'提交失败':command.status==='queued'?'已排队':'正在提交';
@@ -1235,11 +1395,14 @@ async function submitCommand(mode='start') {
   if(!state.runtime)return;
   if(currentSubmission())return;
   const text=$('message-input').value.trim();
-  if(!text&&!draftImages.length)return;
+  if(!text&&!draftImages.length&&!draftFiles.length)return;
   if(mode==='steer'&&!state.activeTurnId)return;
-  const payload={id:crypto.randomUUID(),text,profile:$('profile').value,approval_mode:$('approval-mode').value,source:'web',mode};
+  const payload={id:crypto.randomUUID(),text,profile:$('profile').value,approval_mode:$('approval-mode').value,source:'web',mode,plan_mode:state.thread?!!state.thread.plan_mode:draftPlanMode};
   const submittedImages=draftImages;
   if(submittedImages.length)payload.images=submittedImages.map(({name,mime_type,dataURL})=>({name,mime_type,data:dataURL.split(',',2)[1]}));
+  const submittedFiles=draftFiles;
+  if(submittedFiles.length)payload.files=submittedFiles.map(({name,relative_path,mime_type,dataURL})=>({name,relative_path,mime_type,data:dataURL.split(',',2)[1]}));
+  if(taskMode)payload.task_mode=taskMode;
   if(state.selected)payload.thread_id=state.selected;
   else if(state.draftProject)payload.project_id=state.draftProject;
   if(mode==='steer')payload.expected_turn_id=state.activeTurnId;
@@ -1247,9 +1410,13 @@ async function submitCommand(mode='start') {
   const submission={id:payload.id,generation};
   state.submission=submission;
   $('message-input').value='';
-  state.commands.push({id:payload.id,text,preview_images:submittedImages.map(image=>({name:image.name,preview:image.dataURL})),status:'queued',created_at:Date.now()/1000});
+  state.commands.push({id:payload.id,text,preview_images:submittedImages.map(image=>({name:image.name,preview:image.dataURL})),preview_files:submittedFiles.map(file=>({name:file.name,relative_path:file.relative_path})),status:'queued',created_at:Date.now()/1000});
   draftImages=[];
+  draftFiles=[];
+  taskMode=null;
   renderImageAttachments();
+  renderFileAttachments();
+  renderComposerModes();
   renderTimeline();
   updateSendButton();
   try {
@@ -1262,7 +1429,7 @@ async function submitCommand(mode='start') {
     renderTimeline();
   } catch(error) {
     if(generation!==state.viewGeneration)return;
-    if(!draftImages.length){$('message-input').value=text;draftImages=submittedImages;renderImageAttachments();}
+    if(!draftImages.length&&!draftFiles.length){$('message-input').value=text;draftImages=submittedImages;draftFiles=submittedFiles;taskMode=payload.task_mode||null;renderImageAttachments();renderFileAttachments();renderComposerModes();}
     showRuntimeNote(error.message);
     state.commands=state.commands.filter(value=>value.id!==payload.id);
     renderTimeline();
@@ -1382,16 +1549,31 @@ async function createAutomation(event) {
 
 function bindUI() {
   bindSidebarResize();
-  $('attach-images').addEventListener('click',()=> $('image-input').click());
+  $('add-menu-button').addEventListener('click',()=>{
+    const menu=$('add-menu');
+    menu.hidden=!menu.hidden;
+    $('add-menu-button').setAttribute('aria-expanded',String(!menu.hidden));
+    if(!menu.hidden)renderComposerModes();
+  });
+  $('choose-files').addEventListener('click',()=>{$('file-input').click();closeAddMenu();});
+  $('choose-folder').addEventListener('click',()=>{$('folder-input').click();closeAddMenu();});
   $('image-input').addEventListener('change',event=>{
     addImageFiles([...event.target.files]);
+    event.target.value='';
+  });
+  $('file-input').addEventListener('change',event=>{
+    addFiles([...event.target.files]);
+    event.target.value='';
+  });
+  $('folder-input').addEventListener('change',event=>{
+    addFiles([...event.target.files],true);
     event.target.value='';
   });
   $('message-input').addEventListener('paste',event=>{
     const files=[...event.clipboardData.items].filter(item=>item.kind==='file').map(item=>item.getAsFile()).filter(Boolean);
     if(!files.length)return;
     event.preventDefault();
-    addImageFiles(files);
+    addFiles(files);
   });
   $('composer').addEventListener('dragover',event=>{
     if(![...(event.dataTransfer?.items||[])].some(item=>item.kind==='file'))return;
@@ -1406,8 +1588,71 @@ function bindUI() {
     if(!files.length)return;
     event.preventDefault();
     $('composer').classList.remove('drag-over');
-    addImageFiles(files);
+    addFiles(files);
   });
+  document.addEventListener('click',event=>{if(!event.target.closest('#add-menu')&&!event.target.closest('#add-menu-button'))closeAddMenu();});
+  document.addEventListener('keydown',event=>{if(event.key==='Escape')closeAddMenu();});
+  $('goal-action').addEventListener('click',openGoalDialog);
+  $('goal-cancel').addEventListener('click',()=>$('goal-dialog').close());
+  $('goal-form').addEventListener('submit',async event=>{
+    event.preventDefault();
+    if(!state.selected)return;
+    try { await jsonPost(`/threads/${encodeURIComponent(state.selected)}/goal`,{objective:$('goal-objective').value.trim()}); $('goal-dialog').close(); }
+    catch(error){showRuntimeNote(error.message);}
+  });
+  $('goal-clear').addEventListener('click',async()=>{
+    if(!state.selected)return;
+    try { await api(`/threads/${encodeURIComponent(state.selected)}/goal`,{method:'DELETE'}); $('goal-objective').value=''; $('goal-dialog').close(); }
+    catch(error){showRuntimeNote(error.message);}
+  });
+  $('plan-mode-action').addEventListener('click',async()=>{
+    const current=state.thread?!!state.thread.plan_mode:draftPlanMode;
+    const enabled=!current;
+    if(!state.selected){draftPlanMode=enabled;closeAddMenu();renderComposerModes();return;}
+    try {
+      const thread=await api(`/threads/${encodeURIComponent(state.selected)}`,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({plan_mode:enabled})});
+      if(state.thread?.id===thread.id)state.thread.plan_mode=!!thread.plan_mode;
+      const summary=state.threads.find(item=>item.id===thread.id);if(summary)summary.plan_mode=!!thread.plan_mode;
+      await loadSidebar();
+      closeAddMenu();renderComposerModes();
+    } catch(error){showRuntimeNote(error.message);}
+  });
+  $('record-skill-action').addEventListener('click',()=>{closeAddMenu();$('skill-dialog').showModal();$('skill-name').focus();});
+  $('skill-cancel').addEventListener('click',()=>$('skill-dialog').close());
+  $('skill-form').addEventListener('submit',async event=>{
+    event.preventDefault();
+    if(!state.selected){showRuntimeNote('Start a chat before recording a skill.');return;}
+    const payload={name:$('skill-name').value.trim(),description:$('skill-description').value.trim(),instructions:$('skill-instructions').value.trim()};
+    try {
+      const saved=await jsonPost(`/threads/${encodeURIComponent(state.selected)}/skills`,payload);
+      $('skill-dialog').close();
+      $('skill-name').value='';$('skill-description').value='';$('skill-instructions').value='';
+      showRuntimeNote(`Skill saved: ${saved.path}`);
+    } catch(error){showRuntimeNote(error.message);}
+  });
+  $('sketch-action').addEventListener('click',openSketch);
+  $('sketch-cancel').addEventListener('click',()=>$('sketch-dialog').close());
+  const sketch=$('sketch-canvas'), sketchContext=sketch.getContext('2d');
+  let sketchDrawing=false, sketchHasContent=false;
+  sketch.addEventListener('pointerdown',event=>{
+    sketchDrawing=true;sketchHasContent=true;sketch.setPointerCapture(event.pointerId);$('sketch-add').disabled=false;
+    const [x,y]=canvasPoint(sketch,event);sketchContext.beginPath();sketchContext.moveTo(x,y);
+  });
+  sketch.addEventListener('pointermove',event=>{
+    if(!sketchDrawing)return;
+    const [x,y]=canvasPoint(sketch,event);sketchContext.lineWidth=5;sketchContext.lineCap='round';sketchContext.lineJoin='round';sketchContext.strokeStyle='#263b34';sketchContext.lineTo(x,y);sketchContext.stroke();
+  });
+  sketch.addEventListener('pointerup',()=>{sketchDrawing=false;});
+  sketch.addEventListener('pointercancel',()=>{sketchDrawing=false;});
+  $('sketch-clear').addEventListener('click',()=>{sketchContext.fillStyle='#fff';sketchContext.fillRect(0,0,sketch.width,sketch.height);sketchHasContent=false;$('sketch-add').disabled=true;});
+  $('sketch-add').addEventListener('click',()=>sketch.toBlob(blob=>{
+    if(!blob)return;
+    $('sketch-dialog').close();
+    addImageFiles([new File([blob],'sketch.png',{type:'image/png'})]);
+  },'image/png'));
+  sketchHasContent=false;$('sketch-add').disabled=true;
+  document.querySelectorAll('[data-task-mode]').forEach(button=>button.addEventListener('click',()=>setTaskMode(button.dataset.taskMode)));
+  $('clear-task-mode').addEventListener('click',()=>{taskMode=null;renderComposerModes();});
   document.addEventListener('click',event=>{if(!event.target.closest('#sidebar-menu'))closeSidebarMenu();});
   document.addEventListener('keydown',event=>{if(event.key==='Escape')closeSidebarMenu();});
   $('toggle-archived').addEventListener('click',()=>{state.showArchived=!state.showArchived;$('toggle-archived').title=state.showArchived?'Show active chats':'Show archived chats';loadSidebar();});

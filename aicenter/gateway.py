@@ -31,7 +31,7 @@ from .supervisor import ConflictError, Supervisor
 from .webhooks import MAX_BODY, WebhookVerifier
 
 MAX_JSON_BODY = 2 * 1024 * 1024
-MAX_COMMAND_BODY = 24 * 1024 * 1024
+MAX_COMMAND_BODY = 48 * 1024 * 1024
 
 
 class RequestBodyTooLarge(Exception):
@@ -266,11 +266,14 @@ class Gateway:
                     if not thread:
                         self._json(404, {"error": "thread not found"})
                         return
+                    if len(parts) == 6 and parts[5] == "goal":
+                        self._json(200, {"goal": gateway.supervisor.get_goal(thread_id)})
+                        return
                     if len(parts) >= 7 and parts[5] == "assets":
                         workspace = Path(thread["workspace"]).resolve()
                         relative = unquote("/".join(parts[6:]))
                         target = (workspace / relative).resolve()
-                        allowed_suffixes = {".html", ".htm", ".css", ".js", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".woff", ".woff2", ".ttf"}
+                        allowed_suffixes = {".html", ".htm", ".css", ".js", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".woff", ".woff2", ".ttf", ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".csv", ".txt", ".md", ".json", ".zip"}
                         if not target.is_relative_to(workspace) or not target.is_file() or target.suffix.lower() not in allowed_suffixes:
                             self._json(404, {"error": "asset unavailable"})
                             return
@@ -282,6 +285,8 @@ class Gateway:
                         self.send_header("Content-Type", mimetypes.guess_type(str(target))[0] or "application/octet-stream")
                         self.send_header("Content-Security-Policy", self._workspace_preview_csp())
                         self.send_header("X-Content-Type-Options", "nosniff")
+                        if relative.startswith("attachments/") and target.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp", ".gif"}:
+                            self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{quote(target.name)}")
                         self.send_header("Content-Length", str(len(content)))
                         self.end_headers()
                         self.wfile.write(content)
@@ -437,6 +442,24 @@ class Gateway:
                     if path in ("/api/v1/commands", "/commands"):
                         result = gateway.supervisor.submit(body)
                         self._json(202, result)
+                        return
+                    parts = path.split("/")
+                    if len(parts) == 6 and parts[:4] == ["", "api", "v1", "threads"] and parts[5] == "goal":
+                        result = gateway.supervisor.set_goal(parts[4], str(body.get("objective", "")))
+                        self._json(200, {"goal": result})
+                        return
+                    if len(parts) == 6 and parts[:4] == ["", "api", "v1", "threads"] and parts[5] == "plan-mode":
+                        enabled = body.get("enabled")
+                        if not isinstance(enabled, bool):
+                            raise ValueError("enabled must be a boolean")
+                        self._json(200, gateway.supervisor.set_plan_mode(parts[4], enabled))
+                        return
+                    if len(parts) == 6 and parts[:4] == ["", "api", "v1", "threads"] and parts[5] == "skills":
+                        result = gateway.supervisor.record_skill(
+                            parts[4], str(body.get("name", "")), str(body.get("description", "")),
+                            str(body.get("instructions", "")),
+                        )
+                        self._json(201, result)
                         return
                     if self.path.startswith("/api/v1/threads/") and self.path.endswith("/approval-mode"):
                         thread_id = self.path.split("/")[4]
@@ -596,6 +619,10 @@ class Gateway:
                             thread = gateway.supervisor.rename_thread(thread_id, str(body["title"]))
                         if "project_id" in body:
                             thread = gateway.supervisor.move_thread(thread_id, body.get("project_id"))
+                        if "plan_mode" in body:
+                            if not isinstance(body["plan_mode"], bool):
+                                raise ValueError("plan_mode must be a boolean")
+                            thread = gateway.supervisor.set_plan_mode(thread_id, body["plan_mode"])
                         self._json(200, thread)
                         return
                     self._json(404, {"error": "not found"})
@@ -622,6 +649,12 @@ class Gateway:
                         return
                     gateway.events.broadcast({"kind": "registry/changed"})
                     self._json(200, {"removed": not permanent, "deleted": permanent, "projectId": parts[4]})
+                    return
+                if len(parts) == 6 and parts[:4] == ["", "api", "v1", "threads"] and parts[5] == "goal":
+                    try:
+                        self._json(200, gateway.supervisor.clear_goal(parts[4]))
+                    except ValueError as exc:
+                        self._json(404, {"error": str(exc)})
                     return
                 if len(parts) == 5 and parts[:4] == ["", "api", "v1", "threads"]:
                     try:

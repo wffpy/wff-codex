@@ -6,6 +6,7 @@ import base64
 import binascii
 import hashlib
 import json
+import re
 import shutil
 import threading
 import time
@@ -21,11 +22,15 @@ from .profiles import get_approval_mode, get_profile
 MAX_INPUT_IMAGES = 4
 MAX_INPUT_IMAGE_BYTES = 6 * 1024 * 1024
 MAX_INPUT_IMAGES_BYTES = 16 * 1024 * 1024
+MAX_INPUT_FILES = 20
+MAX_INPUT_FILE_BYTES = 8 * 1024 * 1024
+MAX_INPUT_FILES_BYTES = 16 * 1024 * 1024
 IMAGE_FORMATS = {
     "image/png": (".png", b"\x89PNG\r\n\x1a\n"),
     "image/jpeg": (".jpg", b"\xff\xd8\xff"),
     "image/webp": (".webp", b"RIFF"),
 }
+TASK_MODES = {"documents", "pdf", "spreadsheets"}
 
 
 class ConflictError(ValueError):
@@ -84,11 +89,102 @@ class Supervisor:
         self.broadcast({"kind": "registry/changed"})
         return updated  # type: ignore[return-value]
 
+    def set_plan_mode(self, thread_id: str, enabled: bool) -> dict[str, Any]:
+        thread = self.registry.get_thread(thread_id)
+        if not thread:
+            raise ValueError("thread not found")
+        updated = self.registry.update_thread(thread_id, plan_mode=int(enabled))
+        self.registry.audit("thread", thread_id, "plan_mode_changed", {"enabled": enabled})
+        self.broadcast({"kind": "registry/changed"})
+        return updated  # type: ignore[return-value]
+
+    def get_goal(self, thread_id: str) -> dict[str, Any] | None:
+        thread = self.registry.get_thread(thread_id)
+        if not thread:
+            raise ValueError("thread not found")
+        if not thread.get("codex_thread_id"):
+            return None
+        if not self.runtime or not self.runtime.healthy():
+            raise AppServerError("app-server runtime is unavailable")
+        return self.runtime.request("thread/goal/get", {"threadId": thread["codex_thread_id"]}).get("goal")
+
+    def set_goal(self, thread_id: str, objective: str) -> dict[str, Any]:
+        thread = self.registry.get_thread(thread_id)
+        objective = objective.strip()
+        if not thread:
+            raise ValueError("thread not found")
+        if not objective or len(objective) > 1200:
+            raise ValueError("goal must contain 1 to 1200 characters")
+        if not thread.get("codex_thread_id"):
+            raise ValueError("send a message in this chat before setting a goal")
+        if not self.runtime or not self.runtime.healthy():
+            raise AppServerError("app-server runtime is unavailable")
+        result = self.runtime.request("thread/goal/set", {
+            "threadId": thread["codex_thread_id"], "origin": "user", "objective": objective,
+        })
+        self.registry.audit("thread", thread_id, "goal_set", {"objective": objective})
+        return result.get("goal")
+
+    def clear_goal(self, thread_id: str) -> dict[str, Any]:
+        thread = self.registry.get_thread(thread_id)
+        if not thread:
+            raise ValueError("thread not found")
+        if not thread.get("codex_thread_id"):
+            return {"cleared": False}
+        if not self.runtime or not self.runtime.healthy():
+            raise AppServerError("app-server runtime is unavailable")
+        result = self.runtime.request("thread/goal/clear", {
+            "threadId": thread["codex_thread_id"], "origin": "user",
+        })
+        self.registry.audit("thread", thread_id, "goal_cleared", {})
+        return result
+
+    def record_skill(self, thread_id: str, name: str, description: str, instructions: str) -> dict[str, str]:
+        thread = self.registry.get_thread(thread_id)
+        if not thread:
+            raise ValueError("thread not found")
+        name = name.strip()
+        description = description.strip()
+        instructions = instructions.strip()
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", name):
+            raise ValueError("skill name must use 1-64 letters, numbers, hyphens, or underscores")
+        if not description or len(description) > 240:
+            raise ValueError("skill description must contain 1 to 240 characters")
+        if not instructions or len(instructions) > 32_000:
+            raise ValueError("skill instructions must contain 1 to 32000 characters")
+        workspace = Path(thread["workspace"]).resolve()
+        skill_dir = (workspace / ".agents" / "skills" / name).resolve()
+        if not skill_dir.is_relative_to(workspace):
+            raise ValueError("skill path escaped the chat workspace")
+        skill_file = skill_dir / "SKILL.md"
+        if skill_file.exists():
+            raise ConflictError("a skill with this name already exists in this workspace")
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        skill_file.write_text(
+            f"---\nname: {json.dumps(name)}\ndescription: {json.dumps(description, ensure_ascii=False)}\n---\n\n{instructions}\n",
+            encoding="utf-8",
+        )
+        if self.runtime and self.runtime.healthy():
+            try:
+                self.runtime.request("skills/list", {"cwds": [str(workspace)], "forceReload": True})
+            except AppServerError:
+                pass
+        relative = skill_file.relative_to(workspace).as_posix()
+        self.registry.audit("thread", thread_id, "skill_recorded", {"name": name, "path": relative})
+        return {"name": name, "path": relative}
+
     def submit(self, payload: dict[str, Any], *, internal: bool = False) -> dict[str, Any]:
         text = str(payload.get("text", "")).strip()
         images = self._decode_input_images(payload.get("images", []))
-        if not text and not images:
-            raise ValueError("text or at least one image is required")
+        files = self._decode_input_files(payload.get("files", []))
+        if not text and not images and not files:
+            raise ValueError("text or at least one attachment is required")
+        requested_plan_mode = payload.get("plan_mode")
+        if requested_plan_mode is not None and not isinstance(requested_plan_mode, bool):
+            raise ValueError("plan_mode must be a boolean")
+        task_mode = payload.get("task_mode")
+        if task_mode is not None and task_mode not in TASK_MODES:
+            raise ValueError("task_mode must be documents, pdf, or spreadsheets")
         command_id = payload.get("id") or str(uuid.uuid4())
         payload = {**payload, "id": command_id, "text": text}
         if command_id:
@@ -100,13 +196,19 @@ class Supervisor:
                 frozen = ("text", "mode", "expected_turn_id", "related_command_id", "related_voice_id", "approval_mode")
                 project = self.registry.get_thread(existing["thread_id"])
                 expected_values = {"mode": "start", "approval_mode": existing.get("approval_mode", "ask")}
+                expected_plan_mode = bool(existing.get("plan_mode")) if requested_plan_mode is None else requested_plan_mode
                 existing_hashes = [item.get("sha256") for item in existing.get("input_images", [])]
                 incoming_hashes = [item["sha256"] for item in images]
-                if any(existing[key] != payload.get(key, expected_values.get(key)) for key in frozen) or existing_hashes != incoming_hashes or (payload.get("thread_id") is not None and existing["thread_id"] != payload["thread_id"]) or (payload.get("profile") is not None and existing["profile"] != payload["profile"]) or (payload.get("project_id") is not None and project["project_id"] != payload["project_id"]):
+                existing_file_hashes = [(item.get("relative_path"), item.get("sha256")) for item in existing.get("input_files", [])]
+                incoming_file_hashes = [(item["relative_path"], item["sha256"]) for item in files]
+                project_id = project.get("project_id") if project else None
+                if any(existing[key] != payload.get(key, expected_values.get(key)) for key in frozen) or existing_hashes != incoming_hashes or existing_file_hashes != incoming_file_hashes or existing.get("task_mode") != task_mode or bool(existing.get("plan_mode")) != expected_plan_mode or (payload.get("thread_id") is not None and existing["thread_id"] != payload["thread_id"]) or (payload.get("profile") is not None and existing["profile"] != payload["profile"]) or (payload.get("project_id") is not None and project_id != payload["project_id"]):
                     raise ConflictError("command id already exists with different frozen content")
                 return existing
         thread_id = payload.get("thread_id")
         existing_thread = self.registry.get_thread(thread_id) if thread_id else None
+        plan_mode = bool(existing_thread.get("plan_mode")) if requested_plan_mode is None and existing_thread else bool(requested_plan_mode)
+        payload = {**payload, "plan_mode": plan_mode}
         if thread_id and not existing_thread:
             raise ValueError("thread not found")
         if internal:
@@ -127,8 +229,8 @@ class Supervisor:
                 raise ValueError("project not found")
             workspace = project["workspace"] if project else str(self.root / "workspaces" / "chats" / thread_id)
             Path(workspace).mkdir(parents=True, exist_ok=True)
-            title = text[:48].replace("\n", " ").strip() or "图片消息"
-            self.registry.create_thread(workspace, profile.name, thread_id=thread_id, title=title, project_id=project_id, approval_mode=approval_mode)
+            title = text[:48].replace("\n", " ").strip() or ("图片消息" if images else "附件消息")
+            self.registry.create_thread(workspace, profile.name, thread_id=thread_id, title=title, project_id=project_id, approval_mode=approval_mode, plan_mode=plan_mode)
             self.broadcast({"kind": "registry/changed"})
         else:
             project_id = payload.get("project_id")
@@ -137,14 +239,18 @@ class Supervisor:
             if project_id and project_id != existing_thread["project_id"]:
                 raise ValueError("chat project cannot be changed after creation")
             if existing_thread and existing_thread["title"] == "New chat":
-                self.registry.update_thread(thread_id, title=text[:48].replace("\n", " ").strip() or "图片消息")
+                self.registry.update_thread(thread_id, title=text[:48].replace("\n", " ").strip() or ("图片消息" if images else "附件消息"))
             if not internal and existing_thread.get("approval_mode", "ask") != approval_mode:
                 self.registry.update_thread(thread_id, approval_mode=approval_mode)
+            if not internal and bool(existing_thread.get("plan_mode")) != plan_mode:
+                self.registry.update_thread(thread_id, plan_mode=int(plan_mode))
         workspace = Path(self.registry.get_thread(thread_id)["workspace"])
         input_images = self._save_input_images(workspace, images)
-        command_payload = {key: value for key, value in payload.items() if key != "images"}
+        input_files = self._save_input_files(workspace, files)
+        command_payload = {key: value for key, value in payload.items() if key not in {"images", "files"}}
         try:
-            command = self.registry.create_command({**command_payload, "input_images": input_images,
+            command = self.registry.create_command({**command_payload, "input_images": input_images, "input_files": input_files,
+                                                    "plan_mode": plan_mode, "task_mode": task_mode,
                                                     "actor": "automation" if internal else "single-user",
                                                     "source": "automation" if internal else payload.get("source", "web"),
                                                     "profile": profile.name, "approval_mode": approval_mode, "thread_id": thread_id})
@@ -152,6 +258,11 @@ class Supervisor:
             for image in input_images:
                 try:
                     (workspace / image["path"]).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            for file in input_files:
+                try:
+                    (workspace / file["path"]).unlink(missing_ok=True)
                 except OSError:
                     pass
             raise
@@ -191,6 +302,38 @@ class Supervisor:
         return decoded
 
     @staticmethod
+    def _decode_input_files(files: Any) -> list[dict[str, Any]]:
+        if files is None:
+            return []
+        if not isinstance(files, list) or len(files) > MAX_INPUT_FILES:
+            raise ValueError(f"attach no more than {MAX_INPUT_FILES} files")
+        decoded: list[dict[str, Any]] = []
+        total_bytes = 0
+        for file in files:
+            if not isinstance(file, dict) or not isinstance(file.get("data"), str):
+                raise ValueError("each file attachment must include base64 data")
+            try:
+                content = base64.b64decode(file["data"], validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise ValueError("a file attachment contains invalid base64 data") from exc
+            if not content or len(content) > MAX_INPUT_FILE_BYTES:
+                raise ValueError("each file attachment must be 8 MiB or smaller")
+            total_bytes += len(content)
+            if total_bytes > MAX_INPUT_FILES_BYTES:
+                raise ValueError("combined file attachments exceed 16 MiB")
+            raw_path = str(file.get("relative_path") or file.get("name") or "file").replace("\\", "/")
+            parts = raw_path.split("/")
+            if raw_path.startswith("/") or any(part in {"", ".", ".."} for part in parts):
+                raise ValueError("file attachment paths must stay below the workspace")
+            safe_parts = [re.sub(r"[\x00-\x1f\x7f]", "_", part)[:160] for part in parts]
+            relative_path = "/".join(safe_parts)
+            mime_type = str(file.get("mime_type") or "application/octet-stream")[:120]
+            name = safe_parts[-1]
+            decoded.append({"name": name, "relative_path": relative_path, "mime_type": mime_type,
+                            "bytes": content, "sha256": hashlib.sha256(content).hexdigest()})
+        return decoded
+
+    @staticmethod
     def _save_input_images(workspace: Path, images: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if not images:
             return []
@@ -211,10 +354,44 @@ class Supervisor:
         return saved
 
     @staticmethod
+    def _save_input_files(workspace: Path, files: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not files:
+            return []
+        directory = workspace / "attachments" / uuid.uuid4().hex
+        saved = []
+        try:
+            for file in files:
+                path = (directory / file["relative_path"]).resolve()
+                if not path.is_relative_to(directory.resolve()):
+                    raise ValueError("file attachment path escaped the workspace")
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(file["bytes"])
+                saved.append({"path": path.relative_to(workspace.resolve()).as_posix(), "name": file["name"],
+                              "mime_type": file["mime_type"], "sha256": file["sha256"]})
+        except Exception:
+            for file in saved:
+                (workspace / file["path"]).unlink(missing_ok=True)
+            raise
+        return saved
+
+    @staticmethod
     def _turn_input(command: dict[str, Any], thread: dict[str, Any]) -> list[dict[str, Any]]:
         inputs = []
-        if command.get("text"):
-            inputs.append({"type": "text", "text": command["text"]})
+        text = command.get("text", "")
+        if command.get("input_files"):
+            file_list = "\n".join(f"- {image['path']}" for image in command["input_files"])
+            instruction = f"User attached files in the workspace. Inspect them as needed:\n{file_list}"
+            text = f"{text}\n\n{instruction}".strip()
+        task_instructions = {
+            "documents": "Create or edit the requested Word document in the current workspace. Save the finished .docx file there and provide a concise summary.",
+            "pdf": "Create, read, or edit the requested PDF in the current workspace. Save the finished PDF file there and provide a concise summary.",
+            "spreadsheets": "Create or edit the requested spreadsheet in the current workspace. Save the finished .xlsx or .csv file there and provide a concise summary.",
+        }
+        if command.get("task_mode") in task_instructions:
+            task_instruction = task_instructions[command["task_mode"]]
+            text = f"{task_instruction}\n\n{text}".strip()
+        if text:
+            inputs.append({"type": "text", "text": text})
         workspace = Path(thread["workspace"]).resolve()
         for image in command.get("input_images", []):
             path = (workspace / image["path"]).resolve()
@@ -274,6 +451,19 @@ class Supervisor:
             text = command["text"] or "Please inspect the attached image."
             params = profile.turn_params(native_thread_id, text, thread["workspace"], command.get("approval_mode", "ask"))
             params["input"] = turn_input
+            if command.get("plan_mode"):
+                native_thread = self.runtime.request("thread/read", {"threadId": native_thread_id, "includeTurns": False}).get("thread", {})
+                model = native_thread.get("model") or profile.model
+                if not model:
+                    raise AppServerError("Plan mode could not resolve the current model")
+                params["collaborationMode"] = {
+                    "mode": "plan",
+                    "settings": {
+                        "model": model,
+                        "reasoningEffort": native_thread.get("reasoningEffort"),
+                        "developerInstructions": None,
+                    },
+                }
             params["clientUserMessageId"] = command["id"]
             response = self.runtime.request("turn/start", params)
             native_turn_id = response.get("turn", {}).get("id") or response.get("turnId")

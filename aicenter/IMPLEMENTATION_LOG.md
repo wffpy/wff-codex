@@ -223,3 +223,37 @@ no source changes. The protocol manifest pins revision
   temporary local Git remote. Live GitHub writes and a complete four-stage
   run await a target repository, webhook configuration, and distinct scoped
   credentials. Jira, Bitbucket, and Azure DevOps adapters are still pending.
+
+## 2026-12-09: Web and Mac composer Add tools
+
+- Removed the obsolete Attach 如流 item. Added Files and folders, persistent
+  per-chat Goal, Plan mode, Record a skill, Sketch, and Documents/PDF/
+  Spreadsheets task modes to both the Web and Mac composers.
+- Added bounded file attachment decoding and workspace persistence. Image
+  attachments continue through the native local-image input; other files are
+  referenced from the chat workspace for the model to inspect.
+- Goal operations use the Codex app-server `thread/goal/get`, `set`, and `clear`
+  requests. Plan mode is stored on the AICenter chat and sent as the native
+  `collaborationMode: plan` setting on turns. Skill recording writes a validated
+  `.agents/skills/<name>/SKILL.md` file into that chat's workspace.
+- Sketch creates an image attachment. Documents, PDF, and Spreadsheets modes
+  add scoped instructions to the next request and retain the normal workspace
+  file output path.
+- Matched the Web composer frame, input height, and round action buttons to the
+  Mac composer. The Web Add menu disables Goal and Record a skill until a chat
+  is selected and refreshes Plan mode from the selected chat.
+- Verification: `swift build` and release packaging passed; the app bundle's
+  ad-hoc signature and plist validated. Local `python3 -m compileall`, local
+  `node --check`, remote source/runtime `compileall`, and `git diff --check`
+  passed. The remote host has no Node.js binary.
+- Deployed the Web/API source to `/home/workspace/wff-codex` and the runtime
+  application tree, then restarted the Gateway on port 8787. `/healthz` reports
+  `runtime: true`. The forwarded `http://127.0.0.1:18787/` showed the new menu;
+  Goal and skill forms, Sketch canvas, task-mode badge/clear, and the absence of
+  Attach 如流 were confirmed in the browser.
+- The packaged Mac app opened against the same Gateway. Its Add menu showed all
+  requested actions, and Files and folders opened the native multi-select
+  picker. The picker was closed without selecting or uploading a local file;
+  desktop automation timed out during that dismissal, so further native menu
+  interaction was not verified. No model turn was sent for the document task
+  modes.

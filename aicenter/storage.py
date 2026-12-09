@@ -39,6 +39,7 @@ class Registry:
                     codex_thread_id TEXT,
                     profile TEXT NOT NULL,
                     approval_mode TEXT NOT NULL DEFAULT 'ask',
+                    plan_mode INTEGER NOT NULL DEFAULT 0,
                     status TEXT NOT NULL,
                     mode TEXT NOT NULL DEFAULT 'online',
                     project_id TEXT,
@@ -53,6 +54,9 @@ class Registry:
                     source TEXT NOT NULL,
                     text TEXT NOT NULL,
                     input_images TEXT NOT NULL DEFAULT '[]',
+                    input_files TEXT NOT NULL DEFAULT '[]',
+                    plan_mode INTEGER NOT NULL DEFAULT 0,
+                    task_mode TEXT,
                     thread_id TEXT,
                     profile TEXT NOT NULL,
                     approval_mode TEXT NOT NULL DEFAULT 'ask',
@@ -227,6 +231,8 @@ class Registry:
                 self.db.execute("ALTER TABLE threads ADD COLUMN automation_run_id TEXT")
             if "approval_mode" not in columns:
                 self.db.execute("ALTER TABLE threads ADD COLUMN approval_mode TEXT NOT NULL DEFAULT 'ask'")
+            if "plan_mode" not in columns:
+                self.db.execute("ALTER TABLE threads ADD COLUMN plan_mode INTEGER NOT NULL DEFAULT 0")
             command_columns = {row[1] for row in self.db.execute("PRAGMA table_info(commands)").fetchall()}
             if "cancel_requested" not in command_columns:
                 self.db.execute("ALTER TABLE commands ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0")
@@ -234,6 +240,12 @@ class Registry:
                 self.db.execute("ALTER TABLE commands ADD COLUMN approval_mode TEXT NOT NULL DEFAULT 'ask'")
             if "input_images" not in command_columns:
                 self.db.execute("ALTER TABLE commands ADD COLUMN input_images TEXT NOT NULL DEFAULT '[]'")
+            if "input_files" not in command_columns:
+                self.db.execute("ALTER TABLE commands ADD COLUMN input_files TEXT NOT NULL DEFAULT '[]'")
+            if "plan_mode" not in command_columns:
+                self.db.execute("ALTER TABLE commands ADD COLUMN plan_mode INTEGER NOT NULL DEFAULT 0")
+            if "task_mode" not in command_columns:
+                self.db.execute("ALTER TABLE commands ADD COLUMN task_mode TEXT")
             automation_columns = {row[1] for row in self.db.execute("PRAGMA table_info(automations)").fetchall()}
             for name, sql_type in (("trigger_kind", "TEXT NOT NULL DEFAULT 'schedule'"), ("event_source", "TEXT"),
                                    ("event_pattern", "TEXT"), ("event_filter", "TEXT"),
@@ -261,11 +273,13 @@ class Registry:
         if not row:
             return None
         value = dict(row)
-        if "input_images" in value:
+        for field in ("input_images", "input_files"):
+            if field not in value:
+                continue
             try:
-                value["input_images"] = json.loads(value["input_images"] or "[]")
+                value[field] = json.loads(value[field] or "[]")
             except json.JSONDecodeError:
-                value["input_images"] = []
+                value[field] = []
         return value
 
     def _project_workspace(self, project_id: str) -> Path:
@@ -283,12 +297,12 @@ class Registry:
             (entity_type, entity_id, action, json.dumps(payload, ensure_ascii=True), now()),
         )
 
-    def create_thread(self, workspace: str, profile: str, runtime_group: str = "default", mode: str = "online", parent_thread_id: str | None = None, thread_id: str | None = None, title: str = "New chat", project_id: str | None = None, automation_id: str | None = None, automation_run_id: str | None = None, approval_mode: str = "ask") -> dict[str, Any]:
+    def create_thread(self, workspace: str, profile: str, runtime_group: str = "default", mode: str = "online", parent_thread_id: str | None = None, thread_id: str | None = None, title: str = "New chat", project_id: str | None = None, automation_id: str | None = None, automation_run_id: str | None = None, approval_mode: str = "ask", plan_mode: bool = False) -> dict[str, Any]:
         thread_id = thread_id or str(uuid.uuid4())
         timestamp = now()
         self._execute(
-            "INSERT INTO threads(id,title,workspace,runtime_group,profile,approval_mode,status,mode,project_id,parent_thread_id,automation_id,automation_run_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (thread_id, title, workspace, runtime_group, profile, approval_mode, "created", mode, project_id, parent_thread_id, automation_id, automation_run_id, timestamp, timestamp),
+            "INSERT INTO threads(id,title,workspace,runtime_group,profile,approval_mode,plan_mode,status,mode,project_id,parent_thread_id,automation_id,automation_run_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (thread_id, title, workspace, runtime_group, profile, approval_mode, int(plan_mode), "created", mode, project_id, parent_thread_id, automation_id, automation_run_id, timestamp, timestamp),
         )
         self.audit("thread", thread_id, "created", {"workspace": workspace, "profile": profile})
         return self.get_thread(thread_id)  # type: ignore[return-value]
@@ -593,7 +607,7 @@ class Registry:
                 run["definition"].get("event", {}).get("number") == pull_number]
 
     def update_thread(self, thread_id: str, **fields: Any) -> dict[str, Any] | None:
-        allowed = {"title", "codex_thread_id", "status", "profile", "approval_mode", "mode", "workspace", "project_id", "archived", "parent_thread_id"}
+        allowed = {"title", "codex_thread_id", "status", "profile", "approval_mode", "plan_mode", "mode", "workspace", "project_id", "archived", "parent_thread_id"}
         changes = {key: value for key, value in fields.items() if key in allowed}
         if not changes:
             return self.get_thread(thread_id)
@@ -628,6 +642,8 @@ class Registry:
             "id": data.get("id") or str(uuid.uuid4()), "actor": data.get("actor", "single-user"),
             "source": data.get("source", "web"), "text": data["text"],
             "input_images": json.dumps(data.get("input_images", []), ensure_ascii=True),
+            "input_files": json.dumps(data.get("input_files", []), ensure_ascii=True),
+            "plan_mode": int(bool(data.get("plan_mode", False))), "task_mode": data.get("task_mode"),
             "thread_id": data.get("thread_id"),
             "profile": data.get("profile", "code"), "approval_mode": data.get("approval_mode", "ask"), "mode": data.get("mode", "start"),
             "expected_turn_id": data.get("expected_turn_id"), "related_command_id": data.get("related_command_id"),
@@ -635,7 +651,7 @@ class Registry:
             "created_at": timestamp, "updated_at": timestamp,
         }
         self._execute(
-            "INSERT INTO commands(id,actor,source,text,input_images,thread_id,profile,approval_mode,mode,expected_turn_id,related_command_id,related_voice_id,status,created_at,updated_at) VALUES(:id,:actor,:source,:text,:input_images,:thread_id,:profile,:approval_mode,:mode,:expected_turn_id,:related_command_id,:related_voice_id,:status,:created_at,:updated_at)", values,
+            "INSERT INTO commands(id,actor,source,text,input_images,input_files,plan_mode,task_mode,thread_id,profile,approval_mode,mode,expected_turn_id,related_command_id,related_voice_id,status,created_at,updated_at) VALUES(:id,:actor,:source,:text,:input_images,:input_files,:plan_mode,:task_mode,:thread_id,:profile,:approval_mode,:mode,:expected_turn_id,:related_command_id,:related_voice_id,:status,:created_at,:updated_at)", values,
         )
         self.audit("command", values["id"], "created", values)
         return self.get_command(values["id"])  # type: ignore[return-value]
