@@ -208,6 +208,12 @@ function makeChatButton(thread) {
   title.className = 'chat-name';
   title.textContent = thread.title || thread.id;
   button.appendChild(title);
+  if (state.chatUnread[thread.id]) {
+    const unread = document.createElement('span');
+    unread.className = 'unread-dot';
+    unread.setAttribute('aria-label', 'Unread');
+    button.appendChild(unread);
+  }
   button.addEventListener('click', () => thread.archived ? unarchiveThread(thread.id) : openThread(thread.id));
   button.addEventListener('contextmenu', event => openThreadMenu(event, thread));
   const more = document.createElement('button');
@@ -218,14 +224,21 @@ function makeChatButton(thread) {
 }
 
 function renderSidebar() {
+  const pinnedList = $('pinned-list');
+  const pinnedHeading = $('pinned-heading');
   const projects = $('project-list');
   const standalone = $('standalone-list');
+  pinnedList.replaceChildren();
   projects.replaceChildren();
   standalone.replaceChildren();
+  const pinned = state.showArchived ? [] : state.threads.filter(thread => !thread.archived && !!state.chatPins[thread.id]);
+  pinnedHeading.hidden = pinned.length === 0;
+  for (const thread of pinned) pinnedList.append(makeChatButton(thread));
   const orderedProjects = [...state.projects].sort((a,b) => Number(!!state.projectPins[b.id])-Number(!!state.projectPins[a.id]));
   for (const project of orderedProjects) {
     const allChildren = state.threads.filter(thread => thread.project_id === project.id);
-    const children = allChildren.filter(thread => !!thread.archived === state.showArchived);
+    const children = allChildren.filter(thread => !!thread.archived === state.showArchived
+      && (state.showArchived || !state.chatPins[thread.id]));
     const expanded = state.openProjects[project.id] !== false;
     const row = document.createElement('div');
     row.className = 'project-row';
@@ -260,7 +273,7 @@ function renderSidebar() {
       const list = document.createElement('div');
       list.className = 'project-chat-list';
       const shown = state.expandedProjects[project.id] ? children : children.slice(0, 6);
-      if (!children.length) {
+      if (!children.length && !allChildren.some(thread => !thread.archived && !!state.chatPins[thread.id] && !state.showArchived)) {
         const empty = document.createElement('div');
         empty.className = 'empty-project';
         empty.textContent = state.showArchived ? 'No archived chats' : 'No chats';
@@ -277,10 +290,10 @@ function renderSidebar() {
       projects.append(list);
     }
   }
-  const chats = state.threads.filter(thread => !thread.project_id && !!thread.archived === state.showArchived)
-    .sort((a,b) => Number(!!state.chatPins[b.id])-Number(!!state.chatPins[a.id]));
+  const allChats = state.threads.filter(thread => !thread.project_id && !!thread.archived === state.showArchived);
+  const chats = allChats.filter(thread => state.showArchived || !state.chatPins[thread.id]);
   for (const thread of chats) standalone.append(makeChatButton(thread));
-  if (!chats.length) {
+  if (!chats.length && !allChats.some(thread => !!state.chatPins[thread.id] && !state.showArchived)) {
     const empty = document.createElement('div');
     empty.className = 'empty-project';
     empty.textContent = state.showArchived ? 'No archived chats' : 'No chats';

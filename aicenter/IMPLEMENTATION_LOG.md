@@ -1,5 +1,16 @@
 # AICenter Implementation Log
 
+## 2026-12-09: match Codex pinned and unread chat indicators in Mac app
+
+- Added a dedicated `Pinned` section at the top of the Mac app sidebar. Pinned
+  chats are removed from their Project or standalone Chat section to prevent
+  duplicate rows; they remain assigned to their original Project.
+- Moved the unread indicator to the trailing edge of each chat row and made
+  unread chat titles semibold, matching Codex's sidebar treatment.
+- Applied the same behavior to the web sidebar after confirming the reported
+  screenshots came from the web app: pinned chats now have a global section,
+  and unread rows show a trailing blue dot in addition to semibold text.
+
 ## 2026-12-09: recognize bare bracket-delimited LaTeX blocks
 
 - Markdown rendering now normalizes standalone square-bracket blocks that
