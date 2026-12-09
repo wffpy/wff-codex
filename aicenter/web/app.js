@@ -693,7 +693,8 @@ function renderMarkdown(container, text, complete) {
     container.textContent = text;
     return;
   }
-  container.innerHTML = DOMPurify.sanitize(marked.parse(text || '', {gfm:true,breaks:true}));
+  const markdown = normalizeBareLatexBlocks(text || '');
+  container.innerHTML = DOMPurify.sanitize(marked.parse(markdown, {gfm:true,breaks:true}));
   for (const link of container.querySelectorAll('a[href]')) {
     const url = new URL(link.href, location.href);
     if (!['http:', 'https:'].includes(url.protocol)) link.removeAttribute('href');
@@ -748,6 +749,15 @@ function renderMarkdown(container, text, complete) {
       ignoredTags:['script','noscript','style','textarea','pre','code'],
     });
   }
+}
+
+function normalizeBareLatexBlocks(text) {
+  const latexCommand = /\\(?:sum|prod|int|frac|sqrt|lim|infty|alpha|beta|gamma|delta|theta|xi|pi|cdot|times|left|right|begin|end|mathbf|mathrm|mathbb|partial|nabla|leq|geq|approx|operatorname|text|displaystyle|overline|underline|quad|qquad|pm|cdots)(?![A-Za-z])/;
+  return String(text).replace(/(^|\n)[\t ]*\[[\t ]*\n([\s\S]*?)\n[\t ]*\](?=\n|$)/g, (match, prefix, body) => {
+    const formula = body.trim();
+    if (!latexCommand.test(formula)) return match;
+    return `${prefix}$$\n${formula}\n$$`;
+  });
 }
 
 function appendImage(body, source, alt = '') {

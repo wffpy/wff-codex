@@ -1,5 +1,12 @@
 # AICenter Implementation Log
 
+## 2026-12-09: recognize bare bracket-delimited LaTeX blocks
+
+- Markdown rendering now normalizes standalone square-bracket blocks that
+  contain LaTeX commands such as `\\sum_` or `\\frac{}` into display math
+  delimiters before KaTeX runs. Ordinary Markdown reference/link brackets are
+  left unchanged.
+
 ## 2026-12-09: rich output and project/chat actions
 
 - AICenter runs a `codex app-server` child process and connects to it over a
