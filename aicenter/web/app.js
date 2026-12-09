@@ -756,7 +756,7 @@ function normalizeBareLatexBlocks(text) {
   return String(text).replace(/(^|\n)[\t ]*\[[\t ]*\n([\s\S]*?)\n[\t ]*\](?=\n|$)/g, (match, prefix, body) => {
     const formula = body.trim();
     if (!latexCommand.test(formula)) return match;
-    return `${prefix}$$\n${formula}\n$$`;
+    return `${prefix}<div class="math-display">$$\n${formula}\n$$</div>`;
   });
 }
 

@@ -4,8 +4,9 @@
 
 - Markdown rendering now normalizes standalone square-bracket blocks that
   contain LaTeX commands such as `\\sum_` or `\\frac{}` into display math
-  delimiters before KaTeX runs. Ordinary Markdown reference/link brackets are
-  left unchanged.
+  blocks before KaTeX runs. The block is kept in one HTML text node so the
+  Markdown hard-break renderer does not split the math delimiters. Ordinary
+  Markdown reference/link brackets are left unchanged.
 
 ## 2026-12-09: rich output and project/chat actions
 
