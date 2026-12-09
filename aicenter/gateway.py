@@ -190,8 +190,14 @@ class Gateway:
                 return json.loads(self.rfile.read(length) or b"{}")
 
             def _workspace_preview_csp(self) -> str:
-                host = self.headers.get("Host", f"127.0.0.1:{self.server.server_port}")
-                origin = f"http://{host}"
+                host, port = self.server.server_address[:2]
+                if host == "0.0.0.0":
+                    host = "127.0.0.1"
+                elif host == "::":
+                    host = "::1"
+                if ":" in host and not host.startswith("["):
+                    host = f"[{host}]"
+                origin = f"http://{host}:{port}"
                 return ("sandbox allow-scripts; default-src 'none'; "
                         f"script-src 'unsafe-inline' {origin}; "
                         f"style-src 'unsafe-inline' {origin}; "
