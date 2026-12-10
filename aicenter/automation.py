@@ -106,7 +106,8 @@ class AutomationManager:
             raise ValueError("merge_guard requires the declared merge_pr operation")
         profile = get_profile(payload.get("profile"))
         project_id = payload.get("project_id") or None
-        if project_id and not self.registry.get_project(project_id):
+        user_id = payload.get("user_id")
+        if project_id and not self.registry.get_project(project_id, user_id):
             raise ValueError("project not found")
         prompt = str(payload.get("prompt") or "").strip()
         script_id = payload.get("script_id")
@@ -118,6 +119,7 @@ class AutomationManager:
         if not isinstance(enabled, bool):
             raise ValueError("enabled must be a boolean")
         value = self.registry.create_automation({"name": name, "cron": expression, "timezone": zone,
+                                                  "user_id": user_id,
                                                   "action": action, "profile": profile.name,
                                                   "project_id": project_id, "prompt": prompt if action == "prompt" else None,
                                                   "script_id": script_id if action == "script" else None,

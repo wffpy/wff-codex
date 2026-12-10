@@ -247,6 +247,12 @@ no source changes. The protocol manifest pins revision
   receive the login form instead of a JSON 401 response; browser login at
   `18787` now reaches the authenticated Web shell. Mac remains unchanged until
   the Web session contract is stable.
+- Follow-up owner review: per-user Runtime instances now lazy-start from
+  `user_id`, use `users/<user_id>/codex-home`, and route native events/turns to
+  the matching user process. Gateway thread/project/automation detail and
+  mutation paths received additional owner checks; Automation definitions now
+  carry owner identity. Swift `GatewayClient` exposes the same login endpoint,
+  but Mac UI/session persistence is not yet migrated.
 
 ## 2026-12-09: Web and Mac composer Add tools
 

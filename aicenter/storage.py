@@ -274,6 +274,8 @@ class Registry:
             if "task_mode" not in command_columns:
                 self.db.execute("ALTER TABLE commands ADD COLUMN task_mode TEXT")
             automation_columns = {row[1] for row in self.db.execute("PRAGMA table_info(automations)").fetchall()}
+            if "user_id" not in automation_columns:
+                self.db.execute("ALTER TABLE automations ADD COLUMN user_id TEXT")
             for name, sql_type in (("trigger_kind", "TEXT NOT NULL DEFAULT 'schedule'"), ("event_source", "TEXT"),
                                    ("event_pattern", "TEXT"), ("event_filter", "TEXT"),
                                    ("repository", "TEXT"), ("credential_ref", "TEXT"),
@@ -363,9 +365,13 @@ class Registry:
         self._execute("INSERT INTO projects(id,user_id,title,workspace,created_at,updated_at) VALUES(?,?,?,?,?,?)", (project_id, user_id, title.strip() or "New project", str(workspace), timestamp, timestamp))
         return self.get_project(project_id)  # type: ignore[return-value]
 
-    def get_project(self, project_id: str) -> dict[str, Any] | None:
+    def get_project(self, project_id: str, user_id: str | None = None) -> dict[str, Any] | None:
         with self._lock:
-            return self._row(self.db.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone())
+            query = "SELECT * FROM projects WHERE id=?"
+            params: tuple[Any, ...] = (project_id,)
+            if user_id is not None:
+                query += " AND user_id=?"; params += (user_id,)
+            return self._row(self.db.execute(query, params).fetchone())
 
     def list_projects(self, user_id: str | None = None) -> list[dict[str, Any]]:
         with self._lock:
@@ -485,11 +491,11 @@ class Registry:
         automation_id = str(uuid.uuid4())
         timestamp = now()
         self._execute(
-            """INSERT INTO automations(id,name,version,enabled,project_id,profile,action,cron,timezone,prompt,script_id,
+            """INSERT INTO automations(id,user_id,name,version,enabled,project_id,profile,action,cron,timezone,prompt,script_id,
                trigger_kind,event_source,event_pattern,event_filter,repository,credential_ref,allowed_operations,output_operation,
                last_checked_utc,created_at,updated_at)
-               VALUES(?,?,1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (automation_id, data["name"], int(data.get("enabled", True)), data.get("project_id"), data["profile"],
+               VALUES(?,?,?,1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (automation_id, data.get("user_id"), data["name"], int(data.get("enabled", True)), data.get("project_id"), data["profile"],
              data["action"], data["cron"], data["timezone"], data.get("prompt"), data.get("script_id"),
              data.get("trigger_kind", "schedule"), data.get("event_source"), data.get("event_pattern"),
              data.get("event_filter"), data.get("repository"), data.get("credential_ref"),
@@ -498,14 +504,21 @@ class Registry:
         self.audit("automation", automation_id, "created", {"version": 1, "name": data["name"]})
         return self.get_automation(automation_id)  # type: ignore[return-value]
 
-    def get_automation(self, automation_id: str) -> dict[str, Any] | None:
+    def get_automation(self, automation_id: str, user_id: str | None = None) -> dict[str, Any] | None:
         with self._lock:
-            row = self.db.execute("SELECT * FROM automations WHERE id=?", (automation_id,)).fetchone()
+            query = "SELECT * FROM automations WHERE id=?"
+            params: tuple[Any, ...] = (automation_id,)
+            if user_id is not None:
+                query += " AND user_id=?"; params += (user_id,)
+            row = self.db.execute(query, params).fetchone()
         return self._automation_row(row)
 
-    def list_automations(self) -> list[dict[str, Any]]:
+    def list_automations(self, user_id: str | None = None) -> list[dict[str, Any]]:
         with self._lock:
-            rows = self.db.execute("SELECT * FROM automations WHERE archived=0 ORDER BY updated_at DESC").fetchall()
+            query = "SELECT * FROM automations WHERE archived=0"; params: tuple[Any, ...] = ()
+            if user_id is not None:
+                query += " AND user_id=?"; params = (user_id,)
+            rows = self.db.execute(query + " ORDER BY updated_at DESC", params).fetchall()
         return [self._automation_row(row) for row in rows]  # type: ignore[misc]
 
     def record_automation_delivery(self, source: str, external_id: str, body_sha256: str,

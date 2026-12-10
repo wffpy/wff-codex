@@ -166,6 +166,8 @@ class Gateway:
                     token = value
                     break
         if not token:
+            if not self.registry.list_users():
+                return {"id": None, "status": "active", "role": "legacy"}
             return None
         session = self.registry.get_session(token_hash(token))
         if not session:
@@ -272,17 +274,17 @@ class Gateway:
                     return
                 if path == "/api/v1/threads" or path == "/threads":
                     include_archived = query.get("includeArchived", ["0"])[0] == "1"
-                    self._json(200, gateway.registry.list_threads(include_archived=include_archived, user_id=user["id"]))
+                    self._json(200, gateway.registry.list_threads(include_archived=include_archived, user_id=user.get("id")))
                     return
                 if path == "/api/v1/projects":
-                    self._json(200, {"data": gateway.registry.list_projects(user["id"])})
+                    self._json(200, {"data": gateway.registry.list_projects(user.get("id"))})
                     return
                 if path == "/api/v1/automations":
-                    self._json(200, {"data": gateway.registry.list_automations()})
+                    self._json(200, {"data": gateway.registry.list_automations(user["id"])})
                     return
                 if path.startswith("/api/v1/automations/"):
                     parts = path.split("/")
-                    automation = gateway.registry.get_automation(parts[4])
+                    automation = gateway.registry.get_automation(parts[4], user["id"])
                     if not automation:
                         self._json(404, {"error": "automation not found"})
                         return
@@ -291,13 +293,14 @@ class Gateway:
                     return
                 if path.startswith("/api/v1/automation-runs/"):
                     run = gateway.registry.get_automation_run(path.rsplit("/", 1)[-1])
+                    if run and (gateway.registry.get_automation(run["automation_id"], user["id"]) is None): run = None
                     self._json(200 if run else 404, run or {"error": "run not found"})
                     return
                 if path.startswith("/api/v1/threads/"):
                     parts = path.split("/")
                     thread_id = parts[4]
                     thread = gateway.registry.get_thread(thread_id)
-                    if not thread:
+                    if not thread or (user.get("id") is not None and thread.get("user_id") != user["id"]):
                         self._json(404, {"error": "thread not found"})
                         return
                     if len(parts) == 6 and parts[5] == "goal":
@@ -401,9 +404,10 @@ class Gateway:
                               "eventHead": gateway.registry.event_head(thread_id), "streamEpoch": 1,
                               "commands": gateway.registry.history_for_thread(thread_id),
                               "project": gateway.registry.get_project(thread.get("project_id")) if thread.get("project_id") else None}
-                    if gateway.supervisor.runtime and thread.get("codex_thread_id"):
+                    runtime = gateway.supervisor._runtime_for_thread(thread) if thread.get("codex_thread_id") else None
+                    if runtime and thread.get("codex_thread_id"):
                         try:
-                            result["native"] = gateway.supervisor.runtime.request("thread/read", {"threadId": thread["codex_thread_id"], "includeTurns": False})
+                            result["native"] = runtime.request("thread/read", {"threadId": thread["codex_thread_id"], "includeTurns": False})
                             if result["native"].get("thread", {}).get("status", {}).get("type") == "active":
                                 turn = gateway.supervisor.active_turn(thread)
                                 result["activeTurnId"] = turn["id"] if turn else None
@@ -412,13 +416,15 @@ class Gateway:
                     self._json(200, result)
                     return
                 if path == "/api/v1/requests":
-                    requests = gateway.registry.request_list()
+                    requests = [item for item in gateway.registry.request_list() if not item.get("thread_id") or (gateway.registry.get_thread(item["thread_id"]) or {}).get("user_id") == user["id"]]
                     data = [request_view(item, gateway.registry.get_thread(item["thread_id"])) for item in requests]
                     self._json(200, {"data": data})
                     return
                 if path.startswith("/api/v1/operations/"):
                     operation_id = path.rsplit("/", 1)[-1]
                     operation = gateway.registry.operation(operation_id)
+                    if operation and operation.get("thread_id") and (gateway.registry.get_thread(operation["thread_id"]) or {}).get("user_id") != user["id"]:
+                        operation = None
                     self._json(200 if operation else 404, operation or {"error": "not found"})
                     return
                 if path == "/api/v1/events":
@@ -507,16 +513,22 @@ class Gateway:
                         return
                     parts = path.split("/")
                     if len(parts) == 6 and parts[:4] == ["", "api", "v1", "threads"] and parts[5] == "goal":
+                        thread = gateway.registry.get_thread(parts[4])
+                        if not thread or thread.get("user_id") != user["id"]: self._json(404, {"error": "thread not found"}); return
                         result = gateway.supervisor.set_goal(parts[4], str(body.get("objective", "")))
                         self._json(200, {"goal": result})
                         return
                     if len(parts) == 6 and parts[:4] == ["", "api", "v1", "threads"] and parts[5] == "plan-mode":
+                        thread = gateway.registry.get_thread(parts[4])
+                        if not thread or thread.get("user_id") != user["id"]: self._json(404, {"error": "thread not found"}); return
                         enabled = body.get("enabled")
                         if not isinstance(enabled, bool):
                             raise ValueError("enabled must be a boolean")
                         self._json(200, gateway.supervisor.set_plan_mode(parts[4], enabled))
                         return
                     if len(parts) == 6 and parts[:4] == ["", "api", "v1", "threads"] and parts[5] == "skills":
+                        thread = gateway.registry.get_thread(parts[4])
+                        if not thread or thread.get("user_id") != user["id"]: self._json(404, {"error": "thread not found"}); return
                         result = gateway.supervisor.record_skill(
                             parts[4], str(body.get("name", "")), str(body.get("description", "")),
                             str(body.get("instructions", "")),
@@ -525,6 +537,8 @@ class Gateway:
                         return
                     if self.path.startswith("/api/v1/threads/") and self.path.endswith("/approval-mode"):
                         thread_id = self.path.split("/")[4]
+                        thread = gateway.registry.get_thread(thread_id)
+                        if not thread or thread.get("user_id") != user["id"]: self._json(404, {"error": "thread not found"}); return
                         result = gateway.supervisor.set_approval_mode(thread_id, body.get("approval_mode", ""))
                         self._json(200, result)
                         return
@@ -539,9 +553,9 @@ class Gateway:
                     parts = urlsplit(self.path).path.split("/")
                     if len(parts) == 6 and parts[:4] == ["", "api", "v1", "projects"] and parts[5] == "archive-chats":
                         project_id = parts[4]
-                        if not gateway.registry.get_project(project_id):
+                        if not gateway.registry.get_project(project_id, user["id"]):
                             raise ValueError("project not found")
-                        threads = [thread for thread in gateway.registry.list_threads(include_archived=True)["data"] if thread.get("project_id") == project_id and not thread.get("archived")]
+                        threads = [thread for thread in gateway.registry.list_threads(include_archived=True, user_id=user["id"])["data"] if thread.get("project_id") == project_id and not thread.get("archived")]
                         if any(thread["status"] == "running" for thread in threads):
                             raise ConflictError("project contains a running chat")
                         if any(thread.get("automation_id") or thread.get("automation_run_id") for thread in threads):
@@ -557,7 +571,7 @@ class Gateway:
                         if not gateway.automations:
                             self._json(503, {"error": "automation scheduler unavailable"})
                             return
-                        self._json(201, gateway.automations.create(body))
+                        self._json(201, gateway.automations.create({**body, "user_id": user["id"]}))
                         return
                     if self.path.startswith("/api/v1/automations/"):
                         if not gateway.automations:
@@ -667,6 +681,8 @@ class Gateway:
                     parts = path.split("/")
                     if len(parts) == 5 and parts[:4] == ["", "api", "v1", "projects"]:
                         project_id = parts[4]
+                        if not gateway.registry.get_project(project_id, user["id"]):
+                            self._json(404, {"error": "project not found"}); return
                         project = gateway.registry.update_project(project_id, str(body.get("title", "")))
                         if not project:
                             self._json(404, {"error": "project not found"})
@@ -677,7 +693,7 @@ class Gateway:
                     if len(parts) == 5 and parts[:4] == ["", "api", "v1", "threads"]:
                         thread_id = parts[4]
                         thread = gateway.registry.get_thread(thread_id)
-                        if not thread:
+                        if not thread or thread.get("user_id") != user["id"]:
                             self._json(404, {"error": "thread not found"})
                             return
                         if "title" in body:
@@ -710,6 +726,7 @@ class Gateway:
                 parsed = urlsplit(self.path)
                 parts = parsed.path.split("/")
                 if len(parts) == 5 and parts[:4] == ["", "api", "v1", "projects"]:
+                    if not gateway.registry.get_project(parts[4], user["id"]): self._json(404, {"error": "project not found"}); return
                     permanent = parse_qs(parsed.query).get("permanent", ["0"])[0] == "1"
                     project = gateway.supervisor.delete_project(parts[4]) if permanent else gateway.registry.remove_project(parts[4])
                     if not project:
@@ -719,12 +736,14 @@ class Gateway:
                     self._json(200, {"removed": not permanent, "deleted": permanent, "projectId": parts[4]})
                     return
                 if len(parts) == 6 and parts[:4] == ["", "api", "v1", "threads"] and parts[5] == "goal":
+                    if not gateway.registry.get_thread(parts[4]) or gateway.registry.get_thread(parts[4]).get("user_id") != user["id"]: self._json(404, {"error": "thread not found"}); return
                     try:
                         self._json(200, gateway.supervisor.clear_goal(parts[4]))
                     except ValueError as exc:
                         self._json(404, {"error": str(exc)})
                     return
                 if len(parts) == 5 and parts[:4] == ["", "api", "v1", "threads"]:
+                    if not gateway.registry.get_thread(parts[4]) or gateway.registry.get_thread(parts[4]).get("user_id") != user["id"]: self._json(404, {"error": "thread not found"}); return
                     try:
                         deleted = gateway.supervisor.delete_thread(parts[4])
                         self._json(200, {"deleted": True, "threadId": deleted["id"]})

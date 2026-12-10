@@ -45,6 +45,8 @@ class Supervisor:
         self.max_turns = max(1, max_turns)
         self.broadcast = broadcast or (lambda _: None)
         self.runtime: Runtime | None = None
+        self.runtimes: dict[str, Runtime] = {}
+        self.runtime_errors: dict[str, str] = {}
         self.runtime_error: str | None = None
         self._thread_locks: dict[str, threading.Lock] = {}
         self._global = threading.RLock()
@@ -52,27 +54,43 @@ class Supervisor:
 
     def start(self) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
-        runtime_id = str(uuid.uuid4())
-        self.registry.expire_old_pending(runtime_id)
-        self.runtime = Runtime(self.codex_bin, self.root / "codex" / "default", self.registry, self._on_event, self._on_request, runtime_id=runtime_id)
-        try:
-            self.runtime.start()
-            self.runtime_error = None
-            for command in self.registry.queue():
-                self._dispatch_async(command["id"])
-        except Exception as exc:
-            # The Gateway remains usable for registry/queue inspection when Codex
-            # is not installed. Commands fail before any native RPC is sent and
-            # are not retried automatically.
-            self.runtime_error = (
-                f"{exc} (codex_bin={self.codex_bin}, "
-                f"codex_home={self.root / 'codex' / 'default'})"
-            )
-            self.runtime = None
+        self.runtime = None
+        self.runtime_error = None
+        for command in self.registry.queue():
+            self._dispatch_async(command["id"])
 
     def stop(self) -> None:
-        if self.runtime:
-            self.runtime.stop()
+        for runtime in list(self.runtimes.values()):
+            runtime.stop()
+        self.runtimes.clear()
+        self.runtime = None
+
+    def _runtime_for_user(self, user_id: str) -> Runtime:
+        runtime = self.runtimes.get(user_id)
+        if runtime and runtime.healthy():
+            return runtime
+        if runtime:
+            runtime.stop()
+        runtime_id = f"user-{user_id}"
+        runtime = Runtime(self.codex_bin, self.root / "users" / user_id / "codex-home", self.registry,
+                          lambda message, uid=user_id: self._on_event_for(uid, message), self._on_request,
+                          runtime_id=runtime_id)
+        try:
+            runtime.start()
+        except Exception as exc:
+            self.runtime_errors[user_id] = str(exc)
+            raise
+        self.runtimes[user_id] = runtime
+        return runtime
+
+    def _runtime_for_thread(self, thread: dict[str, Any]) -> Runtime:
+        user_id = thread.get("user_id")
+        if not user_id:
+            # Legacy unowned rows are only usable through the initial/default runtime.
+            if self.runtime is None:
+                self.runtime = self._runtime_for_user("legacy")
+            return self.runtime
+        return self._runtime_for_user(user_id)
 
     def set_approval_mode(self, thread_id: str, mode: str) -> dict[str, Any]:
         thread = self.registry.get_thread(thread_id)
@@ -435,8 +453,7 @@ class Supervisor:
         return self.registry.get_command(command_id)
 
     def _submit_native_turn(self, command: dict[str, Any], thread: dict[str, Any], profile: Any, command_id: str) -> None:
-        if not self.runtime:
-            raise AppServerError("app-server runtime is unavailable")
+        runtime = self._runtime_for_thread(thread)
         native_thread_id = thread.get("codex_thread_id")
         if not native_thread_id:
             raise AppServerError("thread mapping is unavailable")
@@ -446,14 +463,14 @@ class Supervisor:
         turn_input = self._turn_input(command, thread)
         if command["mode"] == "steer":
             params = {"threadId": native_thread_id, "expectedTurnId": command["expected_turn_id"], "input": turn_input, "clientUserMessageId": command["id"]}
-            response = self.runtime.request("turn/steer", params)
+            response = runtime.request("turn/steer", params)
             native_turn_id = response.get("turnId")
         else:
             text = command["text"] or "Please inspect the attached image."
             params = profile.turn_params(native_thread_id, text, thread["workspace"], command.get("approval_mode", "ask"))
             params["input"] = turn_input
             if command.get("plan_mode"):
-                native_thread = self.runtime.request("thread/read", {"threadId": native_thread_id, "includeTurns": False}).get("thread", {})
+                native_thread = runtime.request("thread/read", {"threadId": native_thread_id, "includeTurns": False}).get("thread", {})
                 model = native_thread.get("model") or profile.model
                 if not model:
                     raise AppServerError("Plan mode could not resolve the current model")
@@ -466,20 +483,21 @@ class Supervisor:
                     },
                 }
             params["clientUserMessageId"] = command["id"]
-            response = self.runtime.request("turn/start", params)
+            response = runtime.request("turn/start", params)
             native_turn_id = response.get("turn", {}).get("id") or response.get("turnId")
         self.registry.update_command(command_id, status="submitted", native_turn_id=native_turn_id)
         self._emit(thread["id"], "command/submitted", {"command": self.registry.get_command(command_id), "native": response})
         if native_turn_id and self.registry.get_command(command_id).get("cancel_requested"):
             try:
-                self.runtime.request("turn/interrupt", {"threadId": native_thread_id, "turnId": native_turn_id}, timeout=10)
+                runtime.request("turn/interrupt", {"threadId": native_thread_id, "turnId": native_turn_id}, timeout=10)
             except Exception as exc:
                 self._emit(thread["id"], "command/stopFailed", {"commandId": command_id, "error": str(exc)})
 
     def active_turn(self, thread: dict[str, Any]) -> dict[str, Any] | None:
-        if not self.runtime or not self.runtime.healthy() or not thread.get("codex_thread_id"):
-            raise AppServerError("native runtime or thread is unavailable")
-        page = self.runtime.request("thread/turns/list", {
+        runtime = self._runtime_for_thread(thread)
+        if not thread.get("codex_thread_id"):
+            raise AppServerError("native thread is unavailable")
+        page = runtime.request("thread/turns/list", {
             "threadId": thread["codex_thread_id"], "limit": 20, "sortDirection": "desc",
         }, timeout=10)
         return next((turn for turn in page.get("data", []) if turn.get("status") == "inProgress"), None)
@@ -508,7 +526,7 @@ class Supervisor:
         if command:
             self.registry.request_command_stop(command_id, thread_id)
         self.registry.audit("thread", thread_id, "interrupt_requested", {"nativeTurnId": turn["id"]})
-        self.runtime.request("turn/interrupt", {"threadId": thread["codex_thread_id"], "turnId": turn["id"]}, timeout=10)
+        self._runtime_for_thread(thread).request("turn/interrupt", {"threadId": thread["codex_thread_id"], "turnId": turn["id"]}, timeout=10)
         return {"threadId": thread_id, "turnId": turn["id"], "status": "stopping"}
 
     def _ensure_thread(self, command: dict[str, Any], profile: Any) -> dict[str, Any]:
@@ -540,10 +558,9 @@ class Supervisor:
         return self.registry.get_thread(thread_id)  # type: ignore[return-value]
 
     def _start_native_thread(self, thread: dict[str, Any], profile: Any, approval_mode: str = "ask") -> None:
-        if not self.runtime:
-            raise AppServerError("app-server runtime is unavailable")
+        runtime = self._runtime_for_thread(thread)
         Path(thread["workspace"], ".aicenter-tmp").mkdir(parents=True, exist_ok=True)
-        response = self.runtime.request("thread/start", profile.thread_params(thread["workspace"], self.root, self._automation_env(thread), approval_mode))
+        response = runtime.request("thread/start", profile.thread_params(thread["workspace"], self.root, self._automation_env(thread), approval_mode))
         native_thread_id = response.get("thread", {}).get("id")
         if not native_thread_id:
             raise AppServerError("thread/start did not return a thread id")
@@ -556,9 +573,10 @@ class Supervisor:
         self.registry.audit("thread", thread["id"], "native_started", {"nativeThreadId": native_thread_id, "effective": effective})
 
     def _resume_native_thread(self, thread: dict[str, Any], profile: Any, approval_mode: str = "ask") -> None:
-        if not self.runtime or not thread.get("codex_thread_id"):
+        runtime = self._runtime_for_thread(thread)
+        if not thread.get("codex_thread_id"):
             raise AppServerError("thread mapping is unavailable")
-        response = self.runtime.request("thread/resume", {
+        response = runtime.request("thread/resume", {
             "threadId": thread["codex_thread_id"],
             "cwd": thread["workspace"],
             "excludeTurns": True,
@@ -764,13 +782,17 @@ class Supervisor:
         self.broadcast(event)
 
     def _on_event(self, message: dict[str, Any]) -> None:
+        self._on_event_for(None, message)
+
+    def _on_event_for(self, user_id: str | None, message: dict[str, Any]) -> None:
         params = message.get("params") or {}
         native_thread_id = params.get("threadId") or params.get("thread", {}).get("id")
         matched_thread = self.registry.get_thread_by_native_id(native_thread_id) if native_thread_id else None
         thread_id = matched_thread["id"] if matched_thread else None
         method = message.get("method", "")
-        if method == "serverRequest/resolved" and self.runtime:
-            self.registry.resolve_pending_native(self.runtime.runtime_id, str(params.get("requestId")))
+        runtime = self.runtimes.get(user_id) if user_id else self.runtime
+        if method == "serverRequest/resolved" and runtime:
+            self.registry.resolve_pending_native(runtime.runtime_id, str(params.get("requestId")))
             self.broadcast({"kind": "request/changed"})
         if thread_id and method in {"turn/started", "turn/started"}:
             self.registry.update_thread(thread_id, status="running")
