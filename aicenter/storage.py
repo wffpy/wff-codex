@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import sqlite3
 import threading
@@ -10,6 +11,8 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any
+
+SKILL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 
 
 def now() -> float:
@@ -241,6 +244,75 @@ class Registry:
                     revoked_at REAL,
                     created_at REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS user_skills (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    description TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    UNIQUE(user_id, name)
+                );
+                CREATE TABLE IF NOT EXISTS remote_hosts (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    label TEXT NOT NULL,
+                    connector_id TEXT NOT NULL,
+                    endpoint_ref TEXT NOT NULL,
+                    credential_ref TEXT NOT NULL,
+                    allowed_operations TEXT NOT NULL DEFAULT '[]',
+                    status TEXT NOT NULL DEFAULT 'active',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    UNIQUE(user_id, label)
+                );
+                CREATE TABLE IF NOT EXISTS automation_dirs (
+                    automation_id TEXT NOT NULL,
+                    user_id TEXT NOT NULL,
+                    dir_id TEXT NOT NULL,
+                    label TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    PRIMARY KEY(automation_id, dir_id)
+                );
+                CREATE TABLE IF NOT EXISTS project_dirs (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    project_id TEXT NOT NULL,
+                    label TEXT NOT NULL,
+                    canonical_path TEXT NOT NULL,
+                    mode TEXT NOT NULL DEFAULT 'rw',
+                    created_at REAL NOT NULL,
+                    UNIQUE(project_id,label)
+                );
+                CREATE TABLE IF NOT EXISTS automation_hosts (
+                    automation_id TEXT NOT NULL,
+                    user_id TEXT NOT NULL,
+                    host_id TEXT NOT NULL,
+                    allowed_operations TEXT NOT NULL DEFAULT '[]',
+                    PRIMARY KEY(automation_id, host_id)
+                );
+                CREATE TABLE IF NOT EXISTS model_providers (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    display_name TEXT NOT NULL,
+                    base_url TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    config_key TEXT NOT NULL,
+                    env_key TEXT NOT NULL,
+                    secret_ref TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    UNIQUE(user_id, config_key)
+                );
+                CREATE TABLE IF NOT EXISTS user_tiers (
+                    user_id TEXT NOT NULL,
+                    tier TEXT NOT NULL,
+                    primary_provider_id TEXT NOT NULL,
+                    fallback_provider_id TEXT,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY(user_id, tier)
+                );
                 """
             )
             for table in ("threads", "commands", "projects", "automations"):
@@ -273,6 +345,20 @@ class Registry:
                 self.db.execute("ALTER TABLE commands ADD COLUMN plan_mode INTEGER NOT NULL DEFAULT 0")
             if "task_mode" not in command_columns:
                 self.db.execute("ALTER TABLE commands ADD COLUMN task_mode TEXT")
+            for name in ("tier", "provider_id", "model", "config_key", "config_revision", "fallback_provider_id", "fallback_model", "fallback_config_key", "routing_reason"):
+                if name not in command_columns:
+                    self.db.execute(f"ALTER TABLE commands ADD COLUMN {name} TEXT")
+            session_columns = {row[1] for row in self.db.execute("PRAGMA table_info(sessions)").fetchall()}
+            if "last_seen_at" not in session_columns:
+                self.db.execute("ALTER TABLE sessions ADD COLUMN last_seen_at REAL")
+                self.db.execute("UPDATE sessions SET last_seen_at=created_at WHERE last_seen_at IS NULL")
+            self.db.execute("""CREATE TABLE IF NOT EXISTS login_attempts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL,
+                source TEXT NOT NULL,
+                success INTEGER NOT NULL,
+                created_at REAL NOT NULL
+            )""")
             automation_columns = {row[1] for row in self.db.execute("PRAGMA table_info(automations)").fetchall()}
             if "user_id" not in automation_columns:
                 self.db.execute("ALTER TABLE automations ADD COLUMN user_id TEXT")
@@ -289,6 +375,8 @@ class Registry:
                 workspace = self._project_workspace(row["id"])
                 workspace.mkdir(parents=True, exist_ok=True)
                 self.db.execute("UPDATE projects SET workspace=? WHERE id=?", (str(workspace), row["id"]))
+            self.db.execute("""INSERT OR IGNORE INTO project_dirs(id,user_id,project_id,label,canonical_path,mode,created_at)
+                SELECT id,user_id,id,'default',workspace,'rw',created_at FROM projects WHERE user_id IS NOT NULL AND workspace IS NOT NULL""")
             self.db.execute(
                 """UPDATE threads SET title = substr(replace(
                     (SELECT text FROM commands WHERE commands.thread_id = threads.id
@@ -311,8 +399,11 @@ class Registry:
                 value[field] = []
         return value
 
-    def _project_workspace(self, project_id: str) -> Path:
-        return Path(self.path).resolve().parent / "workspaces" / "projects" / project_id
+    def _project_workspace(self, project_id: str, user_id: str | None = None) -> Path:
+        base = Path(self.path).resolve().parent
+        if user_id:
+            return base / "users" / user_id / "workspaces" / "projects" / project_id
+        return base / "workspaces" / "projects" / project_id
 
     def _execute(self, sql: str, args: tuple[Any, ...] = ()) -> sqlite3.Cursor:
         with self._lock:
@@ -336,9 +427,11 @@ class Registry:
         self.audit("thread", thread_id, "created", {"workspace": workspace, "profile": profile})
         return self.get_thread(thread_id)  # type: ignore[return-value]
 
-    def get_thread(self, thread_id: str) -> dict[str, Any] | None:
+    def get_thread(self, thread_id: str, user_id: str | None = None) -> dict[str, Any] | None:
         with self._lock:
-            return self._row(self.db.execute("SELECT * FROM threads WHERE id=?", (thread_id,)).fetchone())
+            query = "SELECT * FROM threads WHERE id=?"; params: tuple[Any, ...] = (thread_id,)
+            if user_id is not None: query += " AND user_id=?"; params += (user_id,)
+            return self._row(self.db.execute(query, params).fetchone())
 
     def get_thread_by_native_id(self, native_thread_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -359,11 +452,69 @@ class Registry:
 
     def create_project(self, title: str, project_id: str | None = None, user_id: str | None = None) -> dict[str, Any]:
         project_id = project_id or str(uuid.uuid4())
-        workspace = self._project_workspace(project_id)
+        workspace = self._project_workspace(project_id, user_id)
         workspace.mkdir(parents=True, exist_ok=False)
         timestamp = now()
         self._execute("INSERT INTO projects(id,user_id,title,workspace,created_at,updated_at) VALUES(?,?,?,?,?,?)", (project_id, user_id, title.strip() or "New project", str(workspace), timestamp, timestamp))
+        if user_id:
+            self._execute("INSERT INTO project_dirs(id,user_id,project_id,label,canonical_path,mode,created_at) VALUES(?,?,?,?,?,?,?)",
+                          (project_id, user_id, project_id, "default", str(workspace), "rw", timestamp))
         return self.get_project(project_id)  # type: ignore[return-value]
+
+    def add_project_dir(self, user_id: str, project_id: str, label: str, path: str, mode: str) -> dict[str, Any]:
+        project = self.get_project(project_id, user_id)
+        if not project: raise ValueError("project not found")
+        label = self._directory_label(label)
+        if mode not in {"ro", "rw"}: raise ValueError("directory mode must be ro or rw")
+        self._require_unique_dir_label(user_id, project_id, label)
+        target = Path(path).resolve(strict=True)
+        owner_root = (Path(self.path).resolve().parent / "users" / user_id / "workspaces").resolve()
+        # Existing installations may keep workspaces under the data root; these are migrated/claimed roots.
+        if not target.is_dir(): raise ValueError("directory path must exist and be a directory")
+        if not target.is_relative_to(owner_root):
+            raise ValueError("directory must be within the user's managed workspace")
+        return self._insert_project_dir(user_id, project_id, label, target, mode)
+
+    def create_project_dir(self, user_id: str, project_id: str, label: str, mode: str = "rw") -> dict[str, Any]:
+        """Create one extra directory inside the user's workspace. The client does not choose the path."""
+        if not self.get_project(project_id, user_id):
+            raise ValueError("project not found")
+        label = self._directory_label(label)
+        if mode not in {"ro", "rw"}:
+            raise ValueError("directory mode must be ro or rw")
+        self._require_unique_dir_label(user_id, project_id, label)
+        dir_id = str(uuid.uuid4())
+        target = Path(self.path).resolve().parent / "users" / user_id / "workspaces" / "dirs" / dir_id
+        target.mkdir(parents=True, exist_ok=False)
+        return self._insert_project_dir(user_id, project_id, label, target, mode, dir_id)
+
+    @staticmethod
+    def _directory_label(label: str) -> str:
+        label = str(label or "").strip()
+        if not label or label in {"default", ".", ".."} or len(label) > 64 or any(char in label for char in "/\\\x00"):
+            raise ValueError("directory label must contain 1 to 64 characters and no path separators")
+        return label
+
+    def _require_unique_dir_label(self, user_id: str, project_id: str, label: str) -> None:
+        if any(row["label"] == label for row in self.list_project_dirs(user_id, project_id)):
+            raise ValueError("a directory with this label already exists")
+
+    def _insert_project_dir(self, user_id: str, project_id: str, label: str, target: Path, mode: str, dir_id: str | None = None) -> dict[str, Any]:
+        dir_id = dir_id or str(uuid.uuid4())
+        self._execute("INSERT INTO project_dirs(id,user_id,project_id,label,canonical_path,mode,created_at) VALUES(?,?,?,?,?,?,?)",
+                      (dir_id,user_id,project_id,label,str(target),mode,now()))
+        return {"id":dir_id,"project_id":project_id,"label":label,"path":str(target),"mode":mode}
+
+    def list_project_dirs(self, user_id: str, project_id: str) -> list[dict[str, Any]]:
+        if not self.get_project(project_id,user_id): return []
+        with self._lock:
+            rows=self.db.execute("SELECT * FROM project_dirs WHERE user_id=? AND project_id=? ORDER BY label",(user_id,project_id)).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_project_dir(self, user_id: str, dir_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self.db.execute("SELECT * FROM project_dirs WHERE id=? AND user_id=?", (dir_id, user_id)).fetchone()
+        return dict(row) if row else None
 
     def get_project(self, project_id: str, user_id: str | None = None) -> dict[str, Any] | None:
         with self._lock:
@@ -404,23 +555,288 @@ class Registry:
 
     def create_session(self, session_id: str, token_hash_value: str, user_id: str, expires_at: float) -> dict[str, Any]:
         timestamp = now()
-        self._execute("INSERT INTO sessions(id,token_hash,user_id,expires_at,created_at) VALUES(?,?,?,?,?)", (session_id, token_hash_value, user_id, expires_at, timestamp))
+        self._execute("INSERT INTO sessions(id,token_hash,user_id,expires_at,created_at,last_seen_at) VALUES(?,?,?,?,?,?)", (session_id, token_hash_value, user_id, expires_at, timestamp, timestamp))
         return {"id": session_id, "user_id": user_id, "expires_at": expires_at}
 
-    def get_session(self, token_hash_value: str) -> dict[str, Any] | None:
-        with self._lock:
+    def get_session(self, token_hash_value: str, idle_seconds: int = 12 * 3600) -> dict[str, Any] | None:
+        with self._lock, self.db:
             row = self.db.execute("SELECT * FROM sessions WHERE token_hash=? AND revoked_at IS NULL", (token_hash_value,)).fetchone()
-        return dict(row) if row and row["expires_at"] > now() else None
+            if not row or row["expires_at"] <= now():
+                return None
+            seen = row["last_seen_at"] or row["created_at"]
+            if now() - seen > idle_seconds:
+                self.db.execute("UPDATE sessions SET revoked_at=? WHERE token_hash=?", (now(), token_hash_value))
+                return None
+            self.db.execute("UPDATE sessions SET last_seen_at=? WHERE token_hash=?", (now(), token_hash_value))
+        return dict(row)
 
     def revoke_session(self, token_hash_value: str) -> None:
         self._execute("UPDATE sessions SET revoked_at=? WHERE token_hash=?", (now(), token_hash_value))
+
+    def revoke_user_sessions(self, user_id: str) -> None:
+        self._execute("UPDATE sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL", (now(), user_id))
+
+    def disable_user(self, user_id: str) -> None:
+        self._execute("UPDATE users SET status='disabled',updated_at=? WHERE id=?", (now(), user_id))
+        self.revoke_user_sessions(user_id)
+        self.audit("user", user_id, "disabled", {})
+
+    def record_login_attempt(self, username: str, source: str, success: bool) -> None:
+        self._execute("INSERT INTO login_attempts(username,source,success,created_at) VALUES(?,?,?,?)", (username, source, int(success), now()))
+
+    def login_limited(self, username: str, source: str, limit: int = 8, window_seconds: int = 900) -> bool:
+        cutoff = now() - window_seconds
+        with self._lock:
+            count = self.db.execute(
+                "SELECT COUNT(*) FROM login_attempts WHERE username=? AND source=? AND success=0 AND created_at>=?",
+                (username, source, cutoff),
+            ).fetchone()[0]
+            source_count = self.db.execute(
+                "SELECT COUNT(*) FROM login_attempts WHERE source=? AND success=0 AND created_at>=?",
+                (source, cutoff),
+            ).fetchone()[0]
+        return count >= limit or source_count >= limit * 4
+
+    def set_password_hash(self, user_id: str, password_hash: str) -> None:
+        self._execute("UPDATE users SET password_hash=?,updated_at=? WHERE id=?", (password_hash, now(), user_id))
 
     def claim_unowned(self, user_id: str) -> None:
         with self._lock, self.db:
             for table in ("threads", "commands", "projects", "automations"):
                 self.db.execute(f"UPDATE {table} SET user_id=? WHERE user_id IS NULL", (user_id,))
+            self.db.execute("""INSERT OR IGNORE INTO project_dirs(id,user_id,project_id,label,canonical_path,mode,created_at)
+                SELECT id,user_id,id,'default',workspace,'rw',created_at FROM projects WHERE user_id=? AND workspace IS NOT NULL""", (user_id,))
             self.db.execute("INSERT INTO audit(entity_type,entity_id,action,payload,created_at) VALUES(?,?,?,?,?)",
                             ("user", user_id, "claimed_unowned_data", "{}", now()))
+
+    def user_usage(self, user_id: str) -> int:
+        base = Path(self.path).resolve().parent
+        roots = [base / "users" / user_id / "workspaces", base / "users" / user_id / "codex-home"]
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT workspace FROM projects WHERE user_id=? UNION SELECT workspace FROM threads WHERE user_id=? UNION SELECT canonical_path FROM project_dirs WHERE user_id=?",
+                (user_id, user_id, user_id),
+            ).fetchall()
+        for row in rows:
+            if not row[0]:
+                continue
+            path = Path(row[0])
+            if not any(self._path_within(path, root) for root in roots):
+                roots.append(path)
+        return self._directory_bytes(roots)
+
+    @staticmethod
+    def _path_within(path: Path, root: Path) -> bool:
+        try:
+            path.resolve().relative_to(root.resolve())
+            return True
+        except (OSError, ValueError):
+            return False
+
+    @staticmethod
+    def _directory_bytes(roots: list[Path]) -> int:
+        total = 0
+        seen: set[tuple[int, int]] = set()
+        for root in roots:
+            if not root.exists():
+                continue
+            items = [root] if root.is_file() else root.rglob("*")
+            for item in items:
+                try:
+                    if item.is_symlink() or not item.is_file():
+                        continue
+                    stat = item.stat()
+                    key = (stat.st_dev, stat.st_ino)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    total += stat.st_size
+                except OSError:
+                    pass
+        return total
+
+    def user_quota(self, user_id: str) -> int:
+        with self._lock:
+            row = self.db.execute("SELECT quota_bytes FROM users WHERE id=?", (user_id,)).fetchone()
+        return int(row[0]) if row else 0
+
+    def save_model_provider(self, user_id: str, provider_id: str, display_name: str, base_url: str, model: str, config_key: str, env_key: str, secret_ref: str) -> dict[str, Any]:
+        timestamp = now()
+        self._execute(
+            """INSERT INTO model_providers(id,user_id,display_name,base_url,model,config_key,env_key,secret_ref,created_at,updated_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(id) DO UPDATE SET display_name=excluded.display_name,base_url=excluded.base_url,model=excluded.model,updated_at=excluded.updated_at""",
+            (provider_id, user_id, display_name, base_url, model, config_key, env_key, secret_ref, timestamp, timestamp),
+        )
+        self.audit("model_provider", provider_id, "saved", {"user_id": user_id, "model": model, "base_url": base_url})
+        return self.get_model_provider(user_id, provider_id)  # type: ignore[return-value]
+
+    def get_model_provider(self, user_id: str, provider_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self.db.execute("SELECT * FROM model_providers WHERE id=? AND user_id=?", (provider_id, user_id)).fetchone()
+        return dict(row) if row else None
+
+    def list_model_providers(self, user_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self.db.execute("SELECT * FROM model_providers WHERE user_id=? ORDER BY model, display_name", (user_id,)).fetchall()
+        return [dict(row) for row in rows]
+
+    def delete_model_provider(self, user_id: str, provider_id: str) -> dict[str, Any] | None:
+        existing = self.get_model_provider(user_id, provider_id)
+        if not existing:
+            return None
+        for choice in self.user_tiers(user_id).values():
+            if provider_id in {choice.get("primary_provider_id"), choice.get("fallback_provider_id")}:
+                raise ValueError("这个模型还被某一档使用，先改层级再删除")
+        self._execute("DELETE FROM model_providers WHERE id=? AND user_id=?", (provider_id, user_id))
+        self.audit("model_provider", provider_id, "deleted", {"user_id": user_id, "model": existing["model"]})
+        return existing
+
+    def set_user_tiers(self, user_id: str, tiers: dict[str, dict[str, str | None]]) -> dict[str, Any]:
+        timestamp = now()
+        with self._lock, self.db:
+            for tier, choice in tiers.items():
+                primary = choice["primary_provider_id"]
+                fallback = choice.get("fallback_provider_id")
+                self.db.execute(
+                    """INSERT INTO user_tiers(user_id,tier,primary_provider_id,fallback_provider_id,updated_at)
+                       VALUES(?,?,?,?,?)
+                       ON CONFLICT(user_id,tier) DO UPDATE SET primary_provider_id=excluded.primary_provider_id,fallback_provider_id=excluded.fallback_provider_id,updated_at=excluded.updated_at""",
+                    (user_id, tier, primary, fallback, timestamp),
+                )
+            self.db.execute("INSERT INTO audit(entity_type,entity_id,action,payload,created_at) VALUES(?,?,?,?,?)",
+                            ("user", user_id, "tiers_saved", json.dumps({"tiers": sorted(tiers)}), timestamp))
+            self.db.commit()
+        return self.user_tiers(user_id)
+
+    def user_tiers(self, user_id: str) -> dict[str, Any]:
+        with self._lock:
+            rows = self.db.execute("SELECT * FROM user_tiers WHERE user_id=?", (user_id,)).fetchall()
+        return {row["tier"]: {"primary_provider_id": row["primary_provider_id"], "fallback_provider_id": row["fallback_provider_id"], "updated_at": row["updated_at"]} for row in rows}
+
+    def resolve_model(self, user_id: str, tier: str) -> dict[str, Any] | None:
+        chosen = self.user_tiers(user_id).get(tier)
+        if not chosen:
+            return None
+        provider = self.get_model_provider(user_id, chosen["primary_provider_id"])
+        if not provider:
+            return None
+        fallback = self.get_model_provider(user_id, chosen["fallback_provider_id"]) if chosen.get("fallback_provider_id") else None
+        return {
+            "tier": tier, "provider_id": provider["id"], "model": provider["model"], "config_key": provider["config_key"],
+            "config_revision": str(provider["updated_at"]),
+            "fallback_provider_id": fallback["id"] if fallback else None,
+            "fallback_model": fallback["model"] if fallback else None,
+            "fallback_config_key": fallback["config_key"] if fallback else None,
+        }
+
+    def _project_has_skill_name(self, user_id: str, name: str) -> bool:
+        roots: list[Path] = []
+        for project in self.list_projects(user_id):
+            if project.get("workspace"):
+                roots.append(Path(project["workspace"]))
+        with self._lock:
+            rows = self.db.execute("SELECT canonical_path FROM project_dirs WHERE user_id=?", (user_id,)).fetchall()
+        roots.extend(Path(row[0]) for row in rows if row[0])
+        relative = (Path(".agents") / "skills" / name / "SKILL.md", Path("skills") / name / "SKILL.md")
+        for root in roots:
+            if any((root / item).is_file() for item in relative):
+                return True
+        return False
+
+    def create_user_skill(self, user_id: str, name: str, description: str, instructions: str, root: Path) -> dict[str, Any]:
+        name = name.strip()
+        description = description.strip()
+        instructions = instructions.strip()
+        if not SKILL_NAME.fullmatch(name):
+            raise ValueError("skill name must use 1-64 letters, numbers, hyphens, or underscores")
+        if not description or len(description) > 240:
+            raise ValueError("skill description must contain 1 to 240 characters")
+        if not instructions or len(instructions) > 32_000:
+            raise ValueError("skill instructions must contain 1 to 32000 characters")
+        quota = self.user_quota(user_id)
+        extra = len(instructions.encode()) + len(description.encode())
+        if quota and self.user_usage(user_id) + extra > quota:
+            raise ValueError("user storage quota exceeded; new commands are disabled until space is available")
+        with self._lock:
+            existing = self.db.execute("SELECT id FROM user_skills WHERE user_id=? AND name=?", (user_id, name)).fetchone()
+        if existing:
+            raise ValueError("a skill with this name already exists")
+        if self._project_has_skill_name(user_id, name):
+            raise ValueError("a project skill uses this name; same names are rejected until the locked app-server override is verified")
+        skill_dir = (root / "users" / user_id / "codex-home" / "skills" / name).resolve()
+        skill_root = (root / "users" / user_id / "codex-home" / "skills").resolve()
+        if not skill_dir.is_relative_to(skill_root):
+            raise ValueError("skill path escaped user root")
+        skill_file = skill_dir / "SKILL.md"
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        skill_file.write_text(f"---\nname: {name}\ndescription: {description}\n---\n\n{instructions}\n", encoding="utf-8")
+        self._execute("INSERT INTO user_skills(id,user_id,name,description,path,created_at,updated_at) VALUES(?,?,?,?,?,?,?)", (str(uuid.uuid4()), user_id, name, description, str(skill_file), now(), now()))
+        self.audit("skill", name, "created", {"user_id": user_id})
+        return {"name": name, "path": str(skill_file.relative_to(skill_root))}
+
+    def list_user_skills(self, user_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self.db.execute("SELECT id,name,description,updated_at FROM user_skills WHERE user_id=? ORDER BY name", (user_id,)).fetchall()
+        return [dict(row) for row in rows]
+
+    def delete_user_skill(self, user_id: str, name: str, root: Path) -> dict[str, Any] | None:
+        if not SKILL_NAME.fullmatch(name):
+            return None
+        with self._lock:
+            row = self.db.execute("SELECT * FROM user_skills WHERE user_id=? AND name=?", (user_id, name)).fetchone()
+        if row is None:
+            return None
+        skill_root = (root / "users" / user_id / "codex-home" / "skills").resolve()
+        path = Path(row["path"]).resolve()
+        if path.is_relative_to(skill_root) and path.is_file():
+            path.unlink()
+            try:
+                path.parent.rmdir()
+            except OSError:
+                pass
+        self._execute("DELETE FROM user_skills WHERE user_id=? AND name=?", (user_id, name))
+        self.audit("skill", name, "deleted", {"user_id": user_id})
+        return {"name": name, "deleted": True}
+
+    def create_remote_host(self, user_id: str, label: str, connector_id: str, endpoint_ref: str, credential_ref: str, allowed_operations: list[str]) -> dict[str, Any]:
+        host_id = str(uuid.uuid4())
+        timestamp = now()
+        self._execute(
+            """INSERT INTO remote_hosts(id,user_id,label,connector_id,endpoint_ref,credential_ref,allowed_operations,status,created_at,updated_at)
+               VALUES(?,?,?,?,?,?,?,'active',?,?)""",
+            (host_id, user_id, label, connector_id, endpoint_ref, credential_ref, json.dumps(allowed_operations), timestamp, timestamp),
+        )
+        self.audit("remote_host", host_id, "created", {"label": label, "connector_id": connector_id})
+        return self.get_remote_host(host_id, user_id)  # type: ignore[return-value]
+
+    def get_remote_host(self, host_id: str, user_id: str | None = None) -> dict[str, Any] | None:
+        with self._lock:
+            query = "SELECT * FROM remote_hosts WHERE id=?"
+            params: tuple[Any, ...] = (host_id,)
+            if user_id is not None:
+                query += " AND user_id=?"
+                params += (user_id,)
+            row = self.db.execute(query, params).fetchone()
+        return self._host_row(row)
+
+    def get_remote_host_by_label(self, user_id: str, label: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self.db.execute("SELECT * FROM remote_hosts WHERE user_id=? AND label=?", (user_id, label)).fetchone()
+        return self._host_row(row)
+
+    def list_remote_hosts(self, user_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self.db.execute("SELECT * FROM remote_hosts WHERE user_id=? ORDER BY label", (user_id,)).fetchall()
+        return [self._host_row(row) for row in rows]  # type: ignore[misc]
+
+    @staticmethod
+    def _host_row(row: sqlite3.Row | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        value = dict(row)
+        value["allowed_operations"] = json.loads(value["allowed_operations"] or "[]")
+        return value
 
     def update_project(self, project_id: str, title: str) -> dict[str, Any] | None:
         title = title.strip()
@@ -432,14 +848,47 @@ class Registry:
             self.audit("project", project_id, "renamed", {"title": title})
         return project
 
+    def project_delete_blocked(self, project_id: str) -> bool:
+        with self._lock:
+            row = self.db.execute(
+                """SELECT 1 FROM automation_runs AS runs
+                   JOIN automations ON automations.id = runs.automation_id
+                   WHERE runs.status IN ('accepted','starting','running','waiting_approval','unknown','abandoned')
+                     AND (
+                       automations.project_id=?
+                       OR EXISTS (
+                         SELECT 1 FROM automation_dirs
+                         JOIN project_dirs ON project_dirs.id = automation_dirs.dir_id
+                         WHERE automation_dirs.automation_id = automations.id AND project_dirs.project_id=?
+                       )
+                     )
+                   LIMIT 1""",
+                (project_id, project_id),
+            ).fetchone()
+        return row is not None
+
+    def _detach_project_access(self, project_id: str) -> None:
+        timestamp = now()
+        self.db.execute(
+            """UPDATE automations SET version=version+1, project_id=CASE WHEN project_id=? THEN NULL ELSE project_id END, updated_at=?
+               WHERE project_id=? OR id IN (
+                 SELECT automation_id FROM automation_dirs WHERE dir_id IN (SELECT id FROM project_dirs WHERE project_id=?)
+               )""",
+            (project_id, timestamp, project_id, project_id),
+        )
+        self.db.execute("DELETE FROM automation_dirs WHERE dir_id IN (SELECT id FROM project_dirs WHERE project_id=?)", (project_id,))
+        self.db.execute("DELETE FROM project_dirs WHERE project_id=?", (project_id,))
+
     def remove_project(self, project_id: str) -> dict[str, Any] | None:
+        if self.project_delete_blocked(project_id):
+            raise ValueError("project is referenced by an active or unknown Automation")
         with self._lock, self.db:
             row = self.db.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
             if row is None:
                 return None
             project = dict(row)
             self.db.execute("UPDATE threads SET project_id=NULL,updated_at=? WHERE project_id=?", (now(), project_id))
-            self.db.execute("UPDATE automations SET project_id=NULL,updated_at=? WHERE project_id=?", (now(), project_id))
+            self._detach_project_access(project_id)
             self.db.execute("DELETE FROM projects WHERE id=?", (project_id,))
             self.db.execute("INSERT INTO audit(entity_type,entity_id,action,payload,created_at) VALUES(?,?,?,?,?)",
                             ("project", project_id, "removed", json.dumps({"title": project["title"]}), now()))
@@ -451,10 +900,14 @@ class Registry:
             threads = self.db.execute("SELECT * FROM threads WHERE project_id=?", (project_id,)).fetchall()
         if row is None:
             return None
+        if self.project_delete_blocked(project_id):
+            raise ValueError("project is referenced by an active or unknown Automation")
         project = dict(row)
         project_workspace = Path(project["workspace"]).resolve()
-        projects_root = (root / "workspaces" / "projects").resolve()
-        if not project_workspace.is_relative_to(projects_root):
+        project_roots = [(root / "workspaces" / "projects").resolve()]
+        if project.get("user_id"):
+            project_roots.append((root / "users" / project["user_id"] / "workspaces" / "projects").resolve())
+        if not any(project_workspace.is_relative_to(item) for item in project_roots):
             raise ValueError("project workspace is outside the managed projects root")
         for thread in threads:
             if thread["status"] == "running":
@@ -462,7 +915,8 @@ class Registry:
         for thread in threads:
             self.delete_thread(thread["id"])
         with self._lock, self.db:
-            self.db.execute("UPDATE automations SET enabled=0,archived=1,project_id=NULL,updated_at=? WHERE project_id=?", (now(), project_id))
+            self.db.execute("UPDATE automations SET enabled=0,archived=1,updated_at=? WHERE project_id=?", (now(), project_id))
+            self._detach_project_access(project_id)
             self.db.execute("DELETE FROM projects WHERE id=?", (project_id,))
         shutil.rmtree(project_workspace, ignore_errors=True)
         self.audit("project", project_id, "deleted", {"title": project["title"], "workspace": str(project_workspace)})
@@ -503,6 +957,31 @@ class Registry:
         )
         self.audit("automation", automation_id, "created", {"version": 1, "name": data["name"]})
         return self.get_automation(automation_id)  # type: ignore[return-value]
+
+    def save_automation_access(self, automation_id: str, user_id: str, directories: list[dict[str, Any]], hosts: list[dict[str, Any]]) -> None:
+        with self._lock, self.db:
+            automation = self.db.execute("SELECT id FROM automations WHERE id=? AND user_id=?", (automation_id, user_id)).fetchone()
+            if not automation: raise ValueError("automation not found")
+            self.db.execute("DELETE FROM automation_dirs WHERE automation_id=?", (automation_id,))
+            self.db.execute("DELETE FROM automation_hosts WHERE automation_id=?", (automation_id,))
+            for item in directories:
+                project_dir = self.db.execute("SELECT id,mode FROM project_dirs WHERE id=? AND user_id=?", (item["dir_id"], user_id)).fetchone()
+                if not project_dir: raise ValueError("project directory is not owned by this user")
+                if item["mode"] not in {"ro", "rw"} or (project_dir["mode"] == "ro" and item["mode"] == "rw"):
+                    raise ValueError("Automation directory mode exceeds Project directory permission")
+                self.db.execute("INSERT INTO automation_dirs(automation_id,user_id,dir_id,label,mode) VALUES(?,?,?,?,?)", (automation_id,user_id,item["dir_id"],item["label"],item["mode"]))
+            for item in hosts:
+                host = self.db.execute("SELECT id FROM remote_hosts WHERE id=? AND user_id=? AND status='active'", (item["host_id"],user_id)).fetchone()
+                if not host: raise ValueError("remote host is not owned by this user")
+                self.db.execute("INSERT INTO automation_hosts(automation_id,user_id,host_id,allowed_operations) VALUES(?,?,?,?)", (automation_id,user_id,item["host_id"],json.dumps(item["allowed_operations"])))
+            self.db.execute("UPDATE automations SET version=version+1,updated_at=? WHERE id=?", (now(),automation_id))
+        self.audit("automation",automation_id,"access_updated",{"directories":len(directories),"hosts":len(hosts)})
+
+    def automation_access(self, automation_id: str, user_id: str) -> dict[str, list[dict[str, Any]]]:
+        with self._lock:
+            dirs=self.db.execute("SELECT * FROM automation_dirs WHERE automation_id=? AND user_id=?",(automation_id,user_id)).fetchall()
+            hosts=self.db.execute("SELECT * FROM automation_hosts WHERE automation_id=? AND user_id=?",(automation_id,user_id)).fetchall()
+        return {"directories":[dict(row) for row in dirs],"hosts":[{**dict(row),"allowed_operations":json.loads(row["allowed_operations"])} for row in hosts]}
 
     def get_automation(self, automation_id: str, user_id: str | None = None) -> dict[str, Any] | None:
         with self._lock:
@@ -578,6 +1057,19 @@ class Registry:
                                                               "trigger_kind", "event_source", "event_pattern", "event_filter",
                                                               "repository", "credential_ref", "output_operation")}
             definition["allowed_operations"] = json.loads(automation["allowed_operations"] or "[]")
+            owner_id = automation["user_id"] or ""
+            directories = self.db.execute(
+                "SELECT dir_id,label,mode FROM automation_dirs WHERE automation_id=? AND user_id=?",
+                (automation_id, owner_id),
+            ).fetchall()
+            hosts = self.db.execute(
+                """SELECT automation_hosts.host_id, automation_hosts.allowed_operations, remote_hosts.connector_id, remote_hosts.credential_ref
+                   FROM automation_hosts LEFT JOIN remote_hosts ON remote_hosts.id = automation_hosts.host_id
+                   WHERE automation_hosts.automation_id=? AND automation_hosts.user_id=?""",
+                (automation_id, owner_id),
+            ).fetchall()
+            definition["directories"] = [dict(item) for item in directories]
+            definition["hosts"] = [{**dict(item), "allowed_operations": json.loads(item["allowed_operations"] or "[]")} for item in hosts]
             if event is not None:
                 definition["event"] = event
             run_id = str(uuid.uuid4())
@@ -736,10 +1228,14 @@ class Registry:
             "profile": data.get("profile", "code"), "approval_mode": data.get("approval_mode", "ask"), "mode": data.get("mode", "start"),
             "expected_turn_id": data.get("expected_turn_id"), "related_command_id": data.get("related_command_id"),
             "related_voice_id": data.get("related_voice_id"), "status": data.get("status", "queued"),
+            "tier": data.get("tier"), "provider_id": data.get("provider_id"), "model": data.get("model"),
+            "config_key": data.get("config_key"), "config_revision": data.get("config_revision"),
+            "fallback_provider_id": data.get("fallback_provider_id"), "fallback_model": data.get("fallback_model"),
+            "fallback_config_key": data.get("fallback_config_key"), "routing_reason": data.get("routing_reason"),
             "created_at": timestamp, "updated_at": timestamp,
         }
         self._execute(
-            "INSERT INTO commands(id,user_id,actor,source,text,input_images,input_files,plan_mode,task_mode,thread_id,profile,approval_mode,mode,expected_turn_id,related_command_id,related_voice_id,status,created_at,updated_at) VALUES(:id,:user_id,:actor,:source,:text,:input_images,:input_files,:plan_mode,:task_mode,:thread_id,:profile,:approval_mode,:mode,:expected_turn_id,:related_command_id,:related_voice_id,:status,:created_at,:updated_at)", values,
+            "INSERT INTO commands(id,user_id,actor,source,text,input_images,input_files,plan_mode,task_mode,thread_id,profile,approval_mode,mode,expected_turn_id,related_command_id,related_voice_id,status,tier,provider_id,model,config_key,config_revision,fallback_provider_id,fallback_model,fallback_config_key,routing_reason,created_at,updated_at) VALUES(:id,:user_id,:actor,:source,:text,:input_images,:input_files,:plan_mode,:task_mode,:thread_id,:profile,:approval_mode,:mode,:expected_turn_id,:related_command_id,:related_voice_id,:status,:tier,:provider_id,:model,:config_key,:config_revision,:fallback_provider_id,:fallback_model,:fallback_config_key,:routing_reason,:created_at,:updated_at)", values,
         )
         self.audit("command", values["id"], "created", values)
         return self.get_command(values["id"])  # type: ignore[return-value]
@@ -752,7 +1248,7 @@ class Registry:
         return self.get_command(command_id)
 
     def update_command(self, command_id: str, **fields: Any) -> dict[str, Any] | None:
-        allowed = {"thread_id", "status", "native_turn_id", "native_request_id", "error", "attempts", "related_command_id"}
+        allowed = {"thread_id", "status", "native_turn_id", "native_request_id", "error", "attempts", "related_command_id", "model", "provider_id", "config_key", "routing_reason"}
         changes = {key: value for key, value in fields.items() if key in allowed}
         if not changes:
             return self.get_command(command_id)

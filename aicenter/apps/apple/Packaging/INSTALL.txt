@@ -1,0 +1,9 @@
+AICenter Mac App
+
+1. Drag AICenter.app into /Applications.
+2. Open AICenter from Applications.
+3. The default Gateway is http://127.0.0.1:18787.
+
+For a different Gateway, launch the app with AICENTER_GATEWAY_URL set in the
+environment. This build is ad-hoc signed for local verification and is not
+notarized for public distribution.

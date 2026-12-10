@@ -37,6 +37,7 @@ def main() -> None:
     user_sub.add_parser("list")
     disable = user_sub.add_parser("disable")
     disable.add_argument("username")
+    sub.add_parser("rollback-rehearse")
     parser.add_argument("--root", default=os.environ.get("AICENTER_ROOT", ".aicenter"))
     send = sub.add_parser("send")
     send.add_argument("text")
@@ -56,8 +57,12 @@ def main() -> None:
         else:
             user = registry.get_user_by_username(args.username)
             if not user: raise SystemExit("user not found")
-            registry._execute("UPDATE users SET status='disabled',updated_at=? WHERE id=?", (time.time(), user["id"]))
-            print(json.dumps({"disabled": user["username"]}, ensure_ascii=False))
+            registry.disable_user(user["id"])
+            print(json.dumps({"disabled": user["username"], "sessions_revoked": True}, ensure_ascii=False))
+        return
+    if args.command == "rollback-rehearse":
+        from .launch_gate import rehearse_rollback
+        print(json.dumps(rehearse_rollback(Path(args.root).resolve()), ensure_ascii=False))
         return
     elif args.command == "threads":
         result = request(args.url, "GET", "/api/v1/threads")

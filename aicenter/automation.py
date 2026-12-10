@@ -19,6 +19,56 @@ import jmespath
 from .profiles import get_profile
 from .connectors import GitHubConnector, OPERATIONS, REPOSITORY
 
+STATION_OPERATIONS = {
+    "developer": {"comment_issue", "add_label", "create_pr", "push_branch"},
+    "review": {"comment_issue", "review_pr"},
+    "merge": {"merge_pr"},
+}
+_FORBIDDEN_HOSTS = {"localhost", "localhost.localdomain", "metadata.google.internal", "169.254.169.254", "::1"}
+
+
+def validate_endpoint(endpoint: str) -> str:
+    value = endpoint.strip()
+    if not value or any(token in value for token in ("://", "@", "\\", "\x00", " ")):
+        raise ValueError("endpoint must be a host or host:port without credentials")
+    host = value
+    if value.startswith("["):
+        end = value.find("]")
+        if end < 0:
+            raise ValueError("invalid endpoint")
+        host = value[1:end]
+    elif value.count(":") == 1:
+        host, port = value.rsplit(":", 1)
+        if not port.isdigit() or not 1 <= int(port) <= 65535:
+            raise ValueError("invalid endpoint port")
+    elif value.count(":") > 1:
+        raise ValueError("invalid endpoint")
+    lowered = host.lower().rstrip(".")
+    if lowered in _FORBIDDEN_HOSTS or lowered.startswith("127.") or lowered.startswith("0.") or lowered.endswith(".localhost"):
+        raise ValueError("endpoint cannot target loopback or metadata addresses")
+    return value
+
+
+def validate_remote_host(payload: dict[str, Any]) -> dict[str, Any]:
+    if any(key in payload for key in ("token", "secret", "password")):
+        raise ValueError("store a credential reference, not the secret itself")
+    label = str(payload.get("label", "")).strip()
+    connector_id = str(payload.get("connector_id", "")).strip()
+    credential_ref = str(payload.get("credential_ref", "")).strip()
+    operations = payload.get("allowed_operations") or []
+    if not label or len(label) > 80 or any(char in label for char in "/\\"):
+        raise ValueError("label must contain 1-80 characters without path separators")
+    if connector_id not in STATION_OPERATIONS:
+        raise ValueError("connector_id must be developer, review, or merge")
+    if not credential_ref or len(credential_ref) > 120 or any(char in credential_ref for char in "/\\"):
+        raise ValueError("credential_ref must name a stored credential")
+    if not isinstance(operations, list) or not operations or any(not isinstance(item, str) for item in operations):
+        raise ValueError("allowed_operations must list station operations")
+    if any(item not in STATION_OPERATIONS[connector_id] for item in operations):
+        raise ValueError("allowed_operations exceed this station")
+    return {"label": label, "connector_id": connector_id, "endpoint_ref": validate_endpoint(str(payload.get("endpoint_ref", ""))),
+            "credential_ref": credential_ref, "allowed_operations": operations}
+
 
 ACTIVE_STATUSES = {"accepted", "starting", "running", "waiting_approval"}
 SCRIPT_IDS = {"record_time", "merge_guard"}
@@ -47,9 +97,69 @@ class AutomationManager:
     def _minute(timestamp: float) -> int:
         return int(timestamp // 60) * 60
 
-    def _paths(self, automation_id: str) -> tuple[Path, Path]:
-        base = self.root / "workspaces" / "automation" / automation_id
+    def _paths(self, automation_id: str, user_id: str | None = None) -> tuple[Path, Path]:
+        if user_id:
+            base = self.root / "users" / user_id / "workspaces" / "automation" / automation_id
+        else:
+            base = self.root / "workspaces" / "automation" / automation_id
         return base / "work", base / "env"
+
+    def _owner_block(self, automation: dict[str, Any]) -> str | None:
+        user_id = automation.get("user_id")
+        if not user_id:
+            return None
+        user = self.registry.get_user(user_id)
+        if not user or user.get("status") != "active":
+            return "user is not active"
+        quota = self.registry.user_quota(user_id)
+        if quota and self.registry.user_usage(user_id) >= quota:
+            return "user storage quota exceeded; new commands are disabled until space is available"
+        return None
+
+    def _normalize_bindings(self, user_id: str | None, directories: list[dict[str, Any]], hosts: list[dict[str, Any]], action: str) -> dict[str, list[dict[str, Any]]]:
+        if not user_id:
+            raise ValueError("directory and host allowlists require an authenticated owner")
+        if not isinstance(directories, list) or not isinstance(hosts, list):
+            raise ValueError("directories and hosts must be lists")
+        normalized_dirs = []
+        seen_dirs: set[str] = set()
+        for item in directories:
+            if not isinstance(item, dict) or not item.get("dir_id"):
+                raise ValueError("each directory binding needs a dir_id")
+            record = self.registry.get_project_dir(user_id, str(item["dir_id"]))
+            if not record:
+                raise ValueError("project directory is not owned by this user")
+            mode = item.get("mode") or record["mode"]
+            if mode not in {"ro", "rw"} or (record["mode"] == "ro" and mode == "rw"):
+                raise ValueError("Automation directory mode exceeds Project directory permission")
+            if record["id"] in seen_dirs:
+                raise ValueError("directory is already bound")
+            seen_dirs.add(record["id"])
+            normalized_dirs.append({"dir_id": record["id"], "label": record["label"], "mode": mode})
+        normalized_hosts = []
+        seen_hosts: set[str] = set()
+        for item in hosts:
+            if not isinstance(item, dict) or not item.get("host_id"):
+                raise ValueError("each host binding needs a host_id")
+            host = self.registry.get_remote_host(str(item["host_id"]), user_id)
+            if not host or host.get("status") != "active":
+                raise ValueError("remote host is not owned by this user")
+            requested = item.get("allowed_operations") or []
+            if not isinstance(requested, list) or any(not isinstance(operation, str) for operation in requested):
+                raise ValueError("host allowed_operations must be a list of operations")
+            station = STATION_OPERATIONS.get(host["connector_id"], set())
+            registered = set(host["allowed_operations"])
+            if any(operation not in station or operation not in registered for operation in requested):
+                raise ValueError("host operations exceed the station and registration allowlist")
+            if host["connector_id"] == "review" and any(operation in {"push_branch", "create_pr"} for operation in requested):
+                raise ValueError("review station cannot push")
+            if host["connector_id"] == "merge" and action == "prompt":
+                raise ValueError("merge station cannot start a model turn")
+            if host["id"] in seen_hosts:
+                raise ValueError("host is already bound")
+            seen_hosts.add(host["id"])
+            normalized_hosts.append({"host_id": host["id"], "allowed_operations": requested})
+        return {"directories": normalized_dirs, "hosts": normalized_hosts}
 
     def create(self, payload: dict[str, Any]) -> dict[str, Any]:
         name = str(payload.get("name", "")).strip()
@@ -118,6 +228,9 @@ class AutomationManager:
         enabled = payload.get("enabled", True)
         if not isinstance(enabled, bool):
             raise ValueError("enabled must be a boolean")
+        directories = payload.get("directories") or []
+        hosts = payload.get("hosts") or []
+        bindings = self._normalize_bindings(user_id, directories, hosts, action) if directories or hosts else None
         value = self.registry.create_automation({"name": name, "cron": expression, "timezone": zone,
                                                   "user_id": user_id,
                                                   "action": action, "profile": profile.name,
@@ -131,23 +244,45 @@ class AutomationManager:
                                                   "allowed_operations": allowed_operations,
                                                   "output_operation": output_operation,
                                                   "enabled": enabled}, self._minute(time.time()))
+        if bindings:
+            self.registry.save_automation_access(value["id"], user_id, bindings["directories"], bindings["hosts"])
+            value = self.registry.get_automation(value["id"], user_id)
         self._notify()
         return value
 
-    def set_enabled(self, automation_id: str, enabled: Any) -> dict[str, Any]:
+    def bind_access(self, automation_id: str, user_id: str, directories: list[dict[str, Any]], hosts: list[dict[str, Any]]) -> dict[str, Any]:
+        automation = self.registry.get_automation(automation_id, user_id)
+        if not automation:
+            raise ValueError("automation not found")
+        bindings = self._normalize_bindings(user_id, directories, hosts, automation["action"])
+        self.registry.save_automation_access(automation_id, user_id, bindings["directories"], bindings["hosts"])
+        self._notify()
+        return self.registry.get_automation(automation_id, user_id)  # type: ignore[return-value]
+
+    def set_enabled(self, automation_id: str, enabled: Any, user_id: str | None = None) -> dict[str, Any]:
         if not isinstance(enabled, bool):
             raise ValueError("enabled must be a boolean")
+        if user_id is not None and not self.registry.get_automation(automation_id, user_id):
+            raise ValueError("automation not found")
         result = self.registry.set_automation_enabled(automation_id, enabled, self._minute(time.time()))
         self._notify()
         return result
 
-    def archive(self, automation_id: str) -> dict[str, Any]:
+    def archive(self, automation_id: str, user_id: str | None = None) -> dict[str, Any]:
+        if user_id is not None and not self.registry.get_automation(automation_id, user_id):
+            raise ValueError("automation not found")
         result = self.registry.archive_automation(automation_id)
         self._notify()
         return result
 
-    def run_now(self, automation_id: str) -> dict[str, Any]:
-        work, environment = self._paths(automation_id)
+    def run_now(self, automation_id: str, user_id: str | None = None) -> dict[str, Any]:
+        automation = self.registry.get_automation(automation_id, user_id)
+        if not automation:
+            raise ValueError("automation not found")
+        blocked = self._owner_block(automation)
+        if blocked:
+            raise ValueError(blocked)
+        work, environment = self._paths(automation_id, automation.get("user_id"))
         run = self.registry.claim_automation_run(automation_id, "manual", f"manual:{uuid.uuid4()}",
                                                  int(time.time()), str(work), str(environment))
         self._notify()
@@ -174,7 +309,9 @@ class AutomationManager:
                 continue
             if automation["event_filter"] and not jmespath.search(automation["event_filter"], envelope["payload"]):
                 continue
-            work, environment = self._paths(automation["id"])
+            if self._owner_block(automation):
+                continue
+            work, environment = self._paths(automation["id"], automation.get("user_id"))
             event = {"source": source, "external_id": external_id, "event_key": event_key,
                      "title": str(payload.get("title", ""))[:500], "url": str(payload.get("url", ""))[:1000],
                      "number": payload.get("number"), "repository": str(payload.get("repository", ""))[:200],
@@ -237,11 +374,13 @@ class AutomationManager:
                                     {"from": checked, "to": current - 600})
             start = max(checked + 60, current - 600 + 60)
             zone = ZoneInfo(automation["timezone"])
-            work, environment = self._paths(automation["id"])
+            work, environment = self._paths(automation["id"], automation.get("user_id"))
             for planned in range(start, current + 1, 60):
                 local_time = datetime.fromtimestamp(planned, timezone.utc).astimezone(zone)
                 if not croniter.match(automation["cron"], local_time):
                     continue
+                if self._owner_block(automation):
+                    break
                 try:
                     run = self.registry.claim_automation_run(automation["id"], "schedule", f"schedule:{planned}",
                                                              planned, str(work), str(environment))
@@ -271,7 +410,8 @@ class AutomationManager:
         threading.Thread(target=self._launch, args=(run_id,), name=f"automation-run-{run_id}", daemon=True).start()
 
     def _prepare_directories(self, run: dict[str, Any]) -> None:
-        work, environment = self._paths(run["automation_id"])
+        automation = self.registry.get_automation(run["automation_id"])
+        work, environment = self._paths(run["automation_id"], automation.get("user_id") if automation else None)
         if run["workspace"] != str(work) or run["environment"] != str(environment):
             raise ValueError("run workspace does not match its automation")
         for path in (work.parent, work, environment):
@@ -314,12 +454,16 @@ class AutomationManager:
         definition = run["definition"]
         if self.connector:
             self.connector.prepare_workspace(run)
+        if definition.get("action") == "prompt" and any(item.get("connector_id") == "merge" for item in definition.get("hosts") or []):
+            raise ValueError("merge station cannot start a model turn")
+        automation = self.registry.get_automation(run["automation_id"])
+        user_id = automation.get("user_id") if automation else None
         thread = self.registry.get_thread(run["thread_id"])
         if thread is None:
             stamp = datetime.fromtimestamp(run["planned_at_utc"], timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
             self.registry.create_thread(run["workspace"], definition["profile"], thread_id=run["thread_id"],
                                         title=f"{definition['name']} - {stamp}", project_id=definition["project_id"],
-                                        automation_id=run["automation_id"], automation_run_id=run["id"])
+                                        automation_id=run["automation_id"], automation_run_id=run["id"], user_id=user_id)
             self.broadcast({"kind": "registry/changed"})
         elif thread.get("automation_run_id") != run["id"] or thread["workspace"] != run["workspace"]:
             raise ValueError("automation thread mapping is inconsistent")
@@ -336,7 +480,7 @@ class AutomationManager:
             text += ("\n\nReturn only one valid JSON object for the configured connector action, with this shape: "
                      + OUTPUT_SHAPES[definition["output_operation"]])
         self.supervisor.submit({"id": run["command_id"], "thread_id": run["thread_id"],
-                                "profile": definition["profile"], "text": text, "mode": "start"}, internal=True)
+                                "profile": definition["profile"], "text": text, "mode": "start", "user_id": user_id}, internal=True)
 
     def sync_runs(self) -> None:
         for run in self.registry.active_automation_runs():
@@ -357,7 +501,7 @@ class AutomationManager:
             if command["status"] != "submitted" or not command.get("native_turn_id"):
                 continue
             thread = self.registry.get_thread(run["thread_id"])
-            runtime = self.supervisor.runtime
+            runtime = self.supervisor.runtimes.get(thread["user_id"]) if thread and thread.get("user_id") else self.supervisor.runtime
             if not thread or not thread.get("codex_thread_id") or not runtime or not runtime.healthy():
                 continue
             try:

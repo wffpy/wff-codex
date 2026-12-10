@@ -50,6 +50,7 @@
           <div class="title-wrap"><h1 id="chat-title">新聊天</h1><span id="chat-state" class="chat-state" hidden></span></div>
         </div>
         <div class="header-actions">
+          <button id="model-settings" class="icon-button" type="button" title="设置" aria-label="设置"><i data-lucide="settings"></i></button>
           <button id="notifications-button" class="icon-button" type="button" title="待处理请求" aria-label="待处理请求"><i data-lucide="bell"></i><span id="request-count" class="notification-count" hidden>0</span></button>
           <button id="search-button" class="icon-button" type="button" title="搜索当前聊天" aria-label="搜索当前聊天"><i data-lucide="search"></i></button>
           <button id="more-button" class="icon-button" type="button" title="聊天信息" aria-label="聊天信息"><i data-lucide="ellipsis"></i></button>
@@ -58,8 +59,14 @@
       <div id="search-bar" class="search-bar" hidden><input id="search-input" type="search" placeholder="搜索当前聊天" aria-label="搜索当前聊天"><span id="search-count"></span><button id="close-search" class="icon-button" type="button" aria-label="关闭搜索"><i data-lucide="x"></i></button></div>
       <div id="header-popover" class="header-popover" hidden></div>
       <div class="conversation-region">
-        <div id="conversation" class="conversation-scroll"><div id="conversation-content" class="conversation-content"><div id="empty-state" class="empty-state">新聊天</div></div></div>
-        <button id="scroll-to-bottom" class="scroll-to-bottom" type="button" title="回到最新消息" aria-label="回到最新消息" hidden><i data-lucide="arrow-down"></i></button>
+        <div class="conversation-pane">
+          <div id="conversation" class="conversation-scroll"><div id="conversation-content" class="conversation-content"><div id="empty-state" class="empty-state">新聊天</div></div></div>
+          <button id="scroll-to-bottom" class="scroll-to-bottom" type="button" title="回到最新消息" aria-label="回到最新消息" hidden><i data-lucide="arrow-down"></i></button>
+        </div>
+        <aside id="file-viewer" class="file-viewer" hidden>
+          <header><strong id="file-viewer-title">文件</strong><button id="file-viewer-close" class="icon-button" type="button" title="关闭文件" aria-label="关闭文件"><i data-lucide="x"></i></button></header>
+          <div id="file-viewer-body" class="file-viewer-body"></div>
+        </aside>
       </div>
       <div class="composer-area"><form id="composer" class="composer">
         <div id="add-menu" class="add-menu" hidden>
@@ -82,7 +89,7 @@
         <input id="file-input" type="file" multiple hidden>
         <input id="folder-input" type="file" webkitdirectory multiple hidden>
         <div class="composer-bottom">
-          <div class="composer-setup"><button id="add-menu-button" class="icon-button" type="button" title="Add" aria-label="Add" aria-expanded="false"><i data-lucide="plus"></i></button><div class="composer-options"><label for="profile">Profile</label><select id="profile" aria-label="Profile" title="Code: workspace read/write and shell commands. Ops: registered remote hosts. Survey: read-only workspace."><option value="code">Code</option><option value="ops">Ops</option><option value="survey">Survey</option></select><select id="approval-mode" aria-label="Approval mode" title="Approval mode"><option value="ask">Ask for approval</option><option value="approve">Approve for me</option><option value="full">Full access</option></select></div></div>
+          <div class="composer-setup"><button id="add-menu-button" class="icon-button" type="button" title="Add" aria-label="Add" aria-expanded="false"><i data-lucide="plus"></i></button><div class="composer-options"><label for="profile">Profile</label><select id="profile" aria-label="Profile" title="Code: workspace read/write and shell commands. Ops: registered remote hosts. Survey: read-only workspace."><option value="code">Code</option><option value="ops">Ops</option><option value="survey">Survey</option></select><select id="approval-mode" aria-label="Approval mode" title="Approval mode"><option value="ask">Ask for approval</option><option value="approve">Approve for me</option><option value="full">Full access</option></select><button id="plan-mode-chip" class="plan-chip" type="button" hidden title="关闭 Plan mode"><i data-lucide="lightbulb"></i><span>Plan</span></button></div></div>
           <div class="composer-actions"><button id="steer" class="icon-button" type="button" title="Add to active turn" aria-label="Add to active turn" disabled><i data-lucide="corner-up-right"></i></button><button id="send" class="send-button" type="submit" title="Send" aria-label="Send"><i data-lucide="arrow-up"></i></button></div>
         </div>
       </form><div id="runtime-note" class="runtime-note" hidden></div></div>
@@ -91,9 +98,87 @@
   <div id="sidebar-menu" class="sidebar-menu" role="menu" hidden></div>
   <dialog id="goal-dialog" class="project-dialog"><form id="goal-form"><h2>Goal</h2><label for="goal-objective">Goal</label><textarea id="goal-objective" rows="4" maxlength="1200" required></textarea><div class="dialog-actions"><button id="goal-clear" type="button">Clear</button><button id="goal-cancel" type="button">Cancel</button><button type="submit">Save</button></div></form></dialog>
   <dialog id="skill-dialog" class="project-dialog"><form id="skill-form"><h2>Record a skill</h2><label for="skill-name">Name</label><input id="skill-name" required maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9_-]{0,63}"><label for="skill-description">Description</label><input id="skill-description" required maxlength="240"><label for="skill-instructions">Instructions</label><textarea id="skill-instructions" rows="7" maxlength="32000" required></textarea><div class="dialog-actions"><button id="skill-cancel" type="button">Cancel</button><button type="submit">Save skill</button></div></form></dialog>
-  <dialog id="sketch-dialog" class="project-dialog sketch-dialog"><div class="sketch-toolbar"><h2>Sketch</h2><button id="sketch-clear" class="icon-button" type="button" title="Clear sketch" aria-label="Clear sketch"><i data-lucide="rotate-ccw"></i></button></div><canvas id="sketch-canvas" width="960" height="560" aria-label="Sketch canvas"></canvas><div class="dialog-actions"><button id="sketch-cancel" type="button">Cancel</button><button id="sketch-add" type="button">Add to message</button></div></dialog>
+  <dialog id="sketch-dialog" class="sketch-dialog">
+    <div id="sketch-stage" class="sketch-stage" data-tool="pen">
+      <button id="sketch-close" class="sketch-float sketch-close" type="button" title="关闭" aria-label="关闭草图"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+      <div class="sketch-toolset" role="toolbar" aria-label="草图工具">
+        <button type="button" data-sketch-tool="select" title="选择" aria-label="选择"><svg viewBox="0 0 24 24"><path d="M6 4l11 8-5 1-3 5z"/></svg></button>
+        <button type="button" data-sketch-tool="pen" title="画笔" aria-label="画笔" aria-pressed="true"><svg viewBox="0 0 24 24"><path d="M5 16c3-1 4-4 7-5s4-4 7-3"/></svg></button>
+        <button type="button" data-sketch-tool="text" title="文字" aria-label="文字"><svg viewBox="0 0 24 24"><path d="M6 6h12M12 6v12"/></svg></button>
+        <button type="button" data-sketch-tool="rect" title="矩形" aria-label="矩形"><svg viewBox="0 0 24 24"><rect x="5" y="6" width="14" height="12" rx="1.5"/></svg></button>
+        <button type="button" data-sketch-tool="ellipse" title="椭圆" aria-label="椭圆"><svg viewBox="0 0 24 24"><ellipse cx="12" cy="12" rx="7" ry="5.5"/></svg></button>
+      </div>
+      <div class="sketch-history">
+        <button id="sketch-undo" type="button" title="撤销" aria-label="撤销" disabled><svg viewBox="0 0 24 24"><path d="M8 8H4v4"/><path d="M4 12a8 8 0 1 0 2.3-5.7L4 8"/></svg></button>
+        <button id="sketch-redo" type="button" title="重做" aria-label="重做" disabled><svg viewBox="0 0 24 24"><path d="M16 8h4v4"/><path d="M20 12a8 8 0 1 1-2.3-5.7L20 8"/></svg></button>
+      </div>
+      <label class="sketch-size-wrap"><input id="sketch-size" type="range" min="2" max="24" value="5" aria-label="线条粗细"></label>
+      <canvas id="sketch-canvas" aria-label="Sketch canvas"></canvas>
+      <input id="sketch-text" class="sketch-text" hidden aria-label="草图文字">
+      <div id="sketch-colors" class="sketch-colors" role="listbox" aria-label="颜色"></div>
+      <button id="sketch-add" class="sketch-confirm" type="button" title="加入消息" aria-label="加入消息" disabled><svg viewBox="0 0 24 24"><path d="M5 12.5l4.2 4.2L19 7.5"/></svg></button>
+    </div>
+  </dialog>
   <dialog id="rename-dialog" class="project-dialog"><form id="rename-form"><h2 id="rename-heading">Rename</h2><label for="rename-input">Name</label><input id="rename-input" required maxlength="200"><div class="dialog-actions"><button id="rename-cancel" type="button">Cancel</button><button type="submit">Save</button></div></form></dialog>
   <dialog id="project-dialog" class="project-dialog"><form id="project-form"><h2>新建项目</h2><label for="project-name">项目名称</label><input id="project-name" required maxlength="80"><div class="dialog-actions"><button id="cancel-project" type="button">取消</button><button type="submit">创建</button></div></form></dialog>
+  <dialog id="directory-dialog" class="project-dialog"><form id="directory-form"><h2>添加目录</h2><p id="directory-existing"></p><label for="directory-label">名称</label><input id="directory-label" required maxlength="64"><label for="directory-mode">权限</label><select id="directory-mode"><option value="rw">读写</option><option value="ro">只读</option></select><div class="dialog-actions"><button id="directory-cancel" type="button">取消</button><button type="submit">添加</button></div></form></dialog>
+  <dialog id="model-dialog" class="settings-dialog">
+    <div class="settings-shell">
+      <aside class="settings-nav">
+        <div class="settings-nav-head"><h2>设置</h2><button id="settings-close" class="icon-button" type="button" title="关闭" aria-label="关闭设置"><i data-lucide="x"></i></button></div>
+        <input id="settings-search" type="search" placeholder="搜索" aria-label="搜索设置">
+        <nav id="settings-menu"></nav>
+      </aside>
+      <div class="settings-pane">
+        <section id="settings-general" class="settings-page" hidden>
+          <h2>通用</h2>
+          <p>这些选择只用于之后新建的聊天，并留在这台浏览器。</p>
+          <label for="settings-profile">新聊天的 Profile</label>
+          <select id="settings-profile"><option value="code">Code</option><option value="ops">Ops</option><option value="survey">Survey</option></select>
+          <p id="settings-profile-hint" class="settings-hint"></p>
+          <label for="settings-approval">新聊天的审批方式</label>
+          <select id="settings-approval"><option value="ask">Ask for approval</option><option value="approve">Approve for me</option><option value="full">Full access</option></select>
+          <p class="settings-hint">已有聊天的 Profile 不能再改。当前聊天的审批方式仍在输入区里修改。</p>
+        </section>
+        <section id="settings-model" class="settings-page" hidden>
+          <h2>模型</h2>
+          <p>人工聊天固定使用规划档。密钥只保存在你自己的账号下。</p>
+          <h3>当前模型</h3>
+          <div id="model-list" class="model-list"></div>
+          <form id="model-form">
+            <h3 id="model-form-title">添加模型</h3>
+            <label for="model-id">模型</label><input id="model-id" required maxlength="120" placeholder="deepseek-flash">
+            <label for="model-base">接口地址</label><input id="model-base" required placeholder="https://api.example.com/v1">
+            <label for="model-name">备注</label><input id="model-name" maxlength="80" placeholder="可留空，列表以模型名显示">
+            <label for="model-secret">密钥</label><input id="model-secret" type="password" autocomplete="off" placeholder="添加时必填，编辑时留空则保持原密钥">
+            <div class="dialog-actions"><button type="button" id="model-form-reset">改为添加</button><button type="submit">保存模型</button></div>
+          </form>
+          <h3>层级</h3>
+          <label class="model-route-toggle" for="model-route-enabled"><input id="model-route-enabled" type="checkbox">按层级使用不同模型</label>
+          <p id="model-route-hint">默认全部使用同一个模型。打开后可以为每一档单独选择。</p>
+          <div id="model-route-shared">
+            <label for="tier-shared">模型</label><select id="tier-shared"></select>
+          </div>
+          <div id="model-route-tiers" hidden>
+            <label for="tier-planner">规划档</label><select id="tier-planner"></select>
+            <label for="tier-coder">批量编码档</label><select id="tier-coder"></select>
+            <label for="tier-fast">快速档</label><select id="tier-fast"></select>
+            <label for="tier-review">审查档</label><select id="tier-review"></select>
+          </div>
+          <div class="dialog-actions"><button type="button" id="model-tiers-save">保存</button></div>
+        </section>
+        <section id="settings-account" class="settings-page" hidden>
+          <h2>账号</h2>
+          <p id="settings-account-summary"></p>
+          <button id="settings-logout" type="button">退出登录</button>
+        </section>
+        <section id="settings-archived" class="settings-page" hidden>
+          <h2>已归档聊天</h2>
+          <div id="settings-archived-list"></div>
+        </section>
+      </div>
+    </div>
+  </dialog>
   <dialog id="automation-dialog" class="project-dialog automation-dialog"><form id="automation-form"><h2>新建 Automation</h2><label for="automation-name">名称</label><input id="automation-name" required maxlength="80"><label for="automation-project">项目</label><select id="automation-project"><option value="">独立</option></select><label for="automation-trigger">触发</label><select id="automation-trigger"><option value="schedule">定时</option><option value="event">事件</option></select><div id="automation-schedule-fields"><label for="automation-cron">Cron</label><input id="automation-cron" value="0 9 * * 1-5"><label for="automation-timezone">时区</label><input id="automation-timezone" value="Asia/Shanghai"></div><div id="automation-event-fields" hidden><label for="automation-source">事件来源</label><input id="automation-source" placeholder="github"><label for="automation-pattern">事件名</label><input id="automation-pattern" placeholder="issues.opened"><label for="automation-filter">过滤条件</label><input id="automation-filter" placeholder="label == 'ready'"></div><label for="automation-action">动作</label><select id="automation-action"><option value="prompt">Prompt</option><option value="script">Script</option></select><div id="automation-prompt-fields"><label for="automation-prompt">Prompt</label><textarea id="automation-prompt" rows="4"></textarea><label for="automation-output-operation">完成后操作</label><select id="automation-output-operation"><option value="">无</option><option value="comment_issue">评论 issue</option><option value="create_pr">推分支并开 PR</option><option value="review_pr">审查 PR</option></select></div><div id="automation-script-fields" hidden><label for="automation-script">脚本</label><select id="automation-script"><option value="record_time">记录时间</option><option value="merge_guard">检查并合并 PR</option></select></div><label for="automation-profile">Profile</label><select id="automation-profile"><option value="code">code</option><option value="ops">ops</option><option value="survey">survey</option></select><label for="automation-repository">仓库</label><input id="automation-repository" placeholder="owner/repo"><label for="automation-credential">凭证引用</label><input id="automation-credential" placeholder="review"><fieldset class="automation-operation-list"><legend>允许的连接器操作</legend><label><input type="checkbox" value="comment_issue">评论 issue</label><label><input type="checkbox" value="add_label">添加标签</label><label><input type="checkbox" value="push_branch">推送分支</label><label><input type="checkbox" value="create_pr">开 PR</label><label><input type="checkbox" value="review_pr">审查 PR</label><label><input type="checkbox" value="merge_pr">合并 PR</label></fieldset><div class="dialog-actions"><button id="automation-cancel" type="button">取消</button><button type="submit">创建</button></div></form></dialog>
 </body>
 </html>

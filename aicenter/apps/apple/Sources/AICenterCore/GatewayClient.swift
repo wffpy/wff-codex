@@ -16,6 +16,7 @@ public enum GatewayError: Error, LocalizedError {
 
 public protocol GatewayServing: AnyObject {
     func login(username: String, password: String) async throws
+    func logout() async
     func projects() async throws -> [ProjectSummary]
     func threads() async throws -> [ThreadSummary]
     func archivedThreads() async throws -> [ThreadSummary]
@@ -38,11 +39,16 @@ public protocol GatewayServing: AnyObject {
     func deleteThread(_ id: String) async throws
     func branchThread(_ id: String) async throws -> ThreadSummary
     func preview(threadID: String, itemID: String) async throws -> PreviewTarget
+    func modelConfig() async throws -> ModelConfigResponse
+    func saveProvider(id: String?, displayName: String, baseURL: String, model: String, secret: String?) async throws -> ModelProviderPublic
+    func saveTiers(_ tiers: [String: [String: String?]]) async throws
     func connect(threadID: String, after: Int, epoch: Int, onEvent: @escaping @Sendable (NativeEvent) -> Void)
     func disconnect()
 }
 
 public extension GatewayServing {
+    func logout() async {}
+
     func send(text: String, threadID: String?, projectID: String?, profile: String, planMode: Bool,
               taskMode: String?, attachments: [ChatAttachment]) async throws -> CommandRecord {
         guard !planMode, taskMode == nil, attachments.isEmpty else {
@@ -65,6 +71,9 @@ public extension GatewayServing {
     func deleteThread(_ id: String) async throws { throw GatewayError.server(501, "Chat deletion is unavailable.") }
     func branchThread(_ id: String) async throws -> ThreadSummary { throw GatewayError.server(501, "Branching chats is unavailable.") }
     func preview(threadID: String, itemID: String) async throws -> PreviewTarget { throw GatewayError.server(501, "Preview is unavailable.") }
+    func modelConfig() async throws -> ModelConfigResponse { throw GatewayError.server(501, "Model settings are unavailable.") }
+    func saveProvider(id: String?, displayName: String, baseURL: String, model: String, secret: String?) async throws -> ModelProviderPublic { throw GatewayError.server(501, "Model settings are unavailable.") }
+    func saveTiers(_ tiers: [String: [String: String?]]) async throws { throw GatewayError.server(501, "Model settings are unavailable.") }
 }
 
 public final class GatewayClient: GatewayServing {
@@ -81,7 +90,7 @@ public final class GatewayClient: GatewayServing {
 
     public init(baseURL: URL = GatewayClient.defaultBaseURL, sessionToken: String? = ProcessInfo.processInfo.environment["AICENTER_SESSION"], session: URLSession = .shared) {
         self.baseURL = baseURL
-        self.sessionToken = sessionToken
+        self.sessionToken = sessionToken ?? SessionKeychain.load()
         self.session = session
         self.decoder = JSONDecoder()
         self.encoder = JSONEncoder()
@@ -92,6 +101,17 @@ public final class GatewayClient: GatewayServing {
         let body = try JSONSerialization.data(withJSONObject: ["username": username, "password": password])
         let response = try await request(path: "/api/v1/auth/login", method: "POST", body: body, as: LoginResponse.self)
         sessionToken = response.token
+        SessionKeychain.save(response.token)
+    }
+
+    public func logout() async {
+        var request = URLRequest(url: baseURL.appendingPathComponent("api/v1/auth/logout"))
+        request.httpMethod = "POST"
+        if let sessionToken { request.setValue("Bearer \(sessionToken)", forHTTPHeaderField: "Authorization") }
+        _ = try? await session.data(for: request)
+        sessionToken = nil
+        SessionKeychain.clear()
+        disconnect()
     }
 
     public func projects() async throws -> [ProjectSummary] {
@@ -199,6 +219,28 @@ public final class GatewayClient: GatewayServing {
     public func branchThread(_ id: String) async throws -> ThreadSummary {
         let result = try await request(path: "/api/v1/threads/\(pathID(id))/children", method: "POST", body: jsonData([:]), as: BranchThreadResponse.self)
         return result.thread
+    }
+
+    public func modelConfig() async throws -> ModelConfigResponse {
+        try await request(path: "/api/v1/model-config", method: "GET", body: nil, as: ModelConfigResponse.self)
+    }
+
+    public func saveProvider(id: String?, displayName: String, baseURL: String, model: String, secret: String?) async throws -> ModelProviderPublic {
+        var body: [String: Any] = ["display_name": displayName, "base_url": baseURL, "model": model]
+        if let secret, !secret.isEmpty { body["secret"] = secret }
+        let path = id.map { "/api/v1/model-providers/\(pathID($0))" } ?? "/api/v1/model-providers"
+        return try await request(path: path, method: "POST", body: jsonData(body), as: ModelProviderPublic.self)
+    }
+
+    public func saveTiers(_ tiers: [String: [String: String?]]) async throws {
+        var encoded: [String: [String: Any]] = [:]
+        for (tier, choice) in tiers {
+            var item: [String: Any] = [:]
+            if let primary = choice["primary"] ?? nil { item["primary_provider_id"] = primary }
+            if let fallback = choice["fallback"] ?? nil, !fallback.isEmpty { item["fallback_provider_id"] = fallback }
+            encoded[tier] = item
+        }
+        _ = try await request(path: "/api/v1/model-tiers", method: "POST", body: jsonData(["tiers": encoded]), as: EmptyResponse.self)
     }
 
     public func preview(threadID: String, itemID: String) async throws -> PreviewTarget {

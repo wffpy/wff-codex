@@ -12,6 +12,7 @@ from .connectors import GitHubConnector
 from .remote import RemoteManager
 from .storage import Registry
 from .supervisor import Supervisor
+from .models import SecretStore, migrate_service_model, scrub_process_model_env
 from .protocol import PROTOCOL
 
 
@@ -41,7 +42,7 @@ def main() -> None:
     parser.add_argument("--max-turns", type=int, default=int(os.environ.get("AICENTER_MAX_TURNS", "4")))
     args = parser.parse_args()
     root = Path(args.root).resolve()
-    _load_environment_file(Path(os.environ.get("AICENTER_ENV_FILE", "/etc/aicenter/deepseek.env")))
+    env_file = Path(os.environ.get("AICENTER_ENV_FILE", "/etc/aicenter/deepseek.env"))
     registry = Registry(root / "registry.db")
     supervisor = Supervisor(registry, root, args.codex_bin, args.max_turns)
     remote_hosts = {}
@@ -53,6 +54,11 @@ def main() -> None:
     connector = GitHubConnector(registry, root / "automation-connectors.json")
     automations = AutomationManager(registry, supervisor, root, connector=connector)
     gateway = Gateway(root, registry, supervisor, remote, Path(__file__).parent / "web", automations)
+    secrets = SecretStore(root, Path(os.environ.get("AICENTER_SECRET_KEY_FILE", "/etc/aicenter/model-master.key")))
+    supervisor.secrets = secrets
+    gateway.secrets = secrets
+    if migrate_service_model(registry, secrets, root, env_file=env_file):
+        scrub_process_model_env()
     automations.broadcast = gateway.events.broadcast
     supervisor.start()
     automations.start()

@@ -11,6 +11,7 @@ do {
                                 payload: EventPayload(method: "item/agentMessage/delta",
                                                       params: EventParams(item: nil, itemId: item.id, delta: " world", commandId: nil, status: nil)))
         projection.apply(event)
+        projection.flushPendingDeltas()
         precondition(projection.orderedItems.first?.displayText == "hello world")
         print("AICenterMacSmoke: projection and delta merge passed")
 }

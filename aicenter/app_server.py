@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import fcntl
 import os
 import queue
 import socket
@@ -13,6 +14,7 @@ import traceback
 from pathlib import Path
 from typing import Any, Callable
 
+from .models import runtime_environment
 from .ws import WebSocket, WebSocketError
 
 
@@ -46,23 +48,35 @@ class Runtime:
         self._callback_worker: threading.Thread | None = None
         self._started = False
         self._reader_error: str | None = None
+        self._home_lock: Any = None
+        self.last_used_at = time.monotonic()
 
-    def start(self) -> None:
+    def start(self, model_env: dict[str, str] | None = None) -> None:
         with self._lock:
             if self._started:
                 return
             self.codex_home.mkdir(parents=True, exist_ok=True)
+            self._home_lock = (self.codex_home / ".aicenter-app-server.lock").open("a+")
+            try:
+                fcntl.flock(self._home_lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                self._home_lock.close(); self._home_lock = None
+                raise AppServerError("previous app-server process for this CODEX_HOME is not confirmed stopped") from exc
             # Bind to loopback only.  The Gateway is the only externally exposed service.
             with socket.socket() as probe:
                 probe.bind(("127.0.0.1", 0))
                 port = probe.getsockname()[1]
-            env = os.environ.copy()
+            env = runtime_environment(model_env)
             env["CODEX_HOME"] = str(self.codex_home)
-            self.process = subprocess.Popen(
-                [self.codex_bin, "app-server", "--listen", f"ws://127.0.0.1:{port}"],
-                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                text=True,
-            )
+            try:
+                self.process = subprocess.Popen(
+                    [self.codex_bin, "app-server", "--listen", f"ws://127.0.0.1:{port}"],
+                    env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    text=True,
+                )
+            except OSError:
+                self.stop()
+                raise
             last_error: Exception | None = None
             for _ in range(100):
                 try:
@@ -107,6 +121,10 @@ class Runtime:
             self._reader = None
             self._callback_queue.put(None)
             self._callback_worker = None
+            if self._home_lock:
+                fcntl.flock(self._home_lock.fileno(), fcntl.LOCK_UN)
+                self._home_lock.close()
+                self._home_lock = None
 
     def healthy(self) -> bool:
         return self._started and self.ws is not None and self._reader is not None and self._reader.is_alive() and self._reader_error is None
@@ -195,6 +213,7 @@ class Runtime:
             waiter: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=1)
             self._pending[request_id] = waiter
             self.ws.send_text(json.dumps({"jsonrpc": "2.0", "id": int(request_id), "method": method, "params": params or {}}))
+            self.last_used_at = time.monotonic()
         try:
             response = waiter.get(timeout=timeout)
         except queue.Empty as exc:

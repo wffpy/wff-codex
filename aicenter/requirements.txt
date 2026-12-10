@@ -1,2 +1,4 @@
+argon2-cffi==25.1.0
 croniter==6.0.0
+cryptography==46.0.3
 jmespath==1.0.1

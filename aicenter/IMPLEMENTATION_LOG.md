@@ -253,6 +253,15 @@ no source changes. The protocol manifest pins revision
   mutation paths received additional owner checks; Automation definitions now
   carry owner identity. Swift `GatewayClient` exposes the same login endpoint,
   but Mac UI/session persistence is not yet migrated.
+- U1/U2 Web smoke on 18787 after the owner/runtime deployment: `admin` sees 14
+  claimed legacy chats, `regular` sees 0, regular access to an admin thread
+  returns 404, and regular Automation list is empty. Local Python compile,
+  Swift build, and Gateway/Mac gateway regression tests pass.
+- Remaining plan gaps: full owner checks for every legacy route and event,
+  AutomationDir/RemoteHost allowlist storage and execution, quota enforcement,
+  per-user runtime idle/unknown lifecycle, filesystem sandbox enforcement,
+  user-secret storage/migration, and Mac login UI/keychain persistence. These
+  are not counted as complete by the Web smoke.
 
 ## 2026-12-09: Web and Mac composer Add tools
 

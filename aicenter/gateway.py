@@ -23,6 +23,7 @@ from urllib.parse import urlsplit
 from . import __version__
 from .profiles import get_profile
 from .remote import RemoteManager
+from .office_preview import render_office_html
 from .preview import item_target
 from .requests import can_accept
 from .requests import response_for
@@ -30,7 +31,9 @@ from .requests import rejection_action
 from .storage import Registry
 from .supervisor import ConflictError, Supervisor
 from .webhooks import MAX_BODY, WebhookVerifier
-from .auth import new_token, public_user, token_hash, session_expiry, verify_password
+from .auth import IDLE_SECONDS, LOGIN_LIMIT, LOGIN_WINDOW_SECONDS, hash_password, needs_rehash, new_token, public_user, session_expiry, token_hash, verify_password
+from .automation import validate_remote_host
+from .models import delete_user_provider, public_provider, save_user_provider, save_user_tiers
 
 MAX_JSON_BODY = 2 * 1024 * 1024
 MAX_COMMAND_BODY = 48 * 1024 * 1024
@@ -41,22 +44,28 @@ class RequestBodyTooLarge(Exception):
 
 
 class EventHub:
-    def __init__(self):
+    def __init__(self, registry: Registry | None = None):
         self._lock = threading.Lock()
         self._clients: dict[socket.socket, dict[str, Any]] = {}
+        self.registry = registry
 
-    def add(self, sock: socket.socket) -> None:
+    def add(self, sock: socket.socket, user_id: str | None = None) -> None:
         with self._lock:
-            self._clients[sock] = {"thread_id": None, "seen": 0, "buffering": False, "buffer": [], "send_lock": threading.Lock()}
+            self._clients[sock] = {"user_id": user_id, "thread_id": None, "seen": 0, "buffering": False, "buffer": [], "send_lock": threading.Lock()}
 
     def remove(self, sock: socket.socket) -> None:
         with self._lock:
             self._clients.pop(sock, None)
 
     def subscribe(self, sock: socket.socket, thread_id: str, after: int, registry: Registry) -> None:
+        thread = registry.get_thread(thread_id)
+        if not thread:
+            return
         with self._lock:
             client = self._clients.get(sock)
             if client is None:
+                return
+            if client["user_id"] is not None and thread.get("user_id") != client["user_id"]:
                 return
             client["thread_id"] = thread_id
             client["seen"] = after
@@ -103,15 +112,26 @@ class EventHub:
                 self.remove(sock)
 
     def broadcast(self, event: dict[str, Any]) -> None:
+        owner_id = event.get("user_id")
+        thread_id = event.get("threadId")
+        if owner_id is None and thread_id and self.registry:
+            thread = self.registry.get_thread(thread_id)
+            owner_id = thread.get("user_id") if thread else None
         with self._lock:
             clients = tuple(self._clients.items())
             for _, client in clients:
-                if event.get("threadId") and event["threadId"] == client["thread_id"] and client["buffering"]:
+                if client["user_id"] is not None and owner_id is None:
+                    continue
+                if client["user_id"] is not None and owner_id != client["user_id"]:
+                    continue
+                if thread_id and thread_id == client["thread_id"] and client["buffering"]:
                     client["buffer"].append(event)
         for sock, client in clients:
-            if event.get("threadId") and client["thread_id"] != event["threadId"]:
+            if client["user_id"] is not None and owner_id != client["user_id"]:
                 continue
-            if event.get("threadId") and client["buffering"]:
+            if thread_id and client["thread_id"] != thread_id:
+                continue
+            if thread_id and client["buffering"]:
                 continue
             self._send(sock, event)
 
@@ -152,7 +172,8 @@ class Gateway:
         self.static_dir = static_dir
         self.automations = automations
         self.webhooks = WebhookVerifier(root / "automation-webhooks.json")
-        self.events = EventHub()
+        self.events = EventHub(registry)
+        self.secrets = None
         self.supervisor.broadcast = self.events.broadcast
 
     def authenticate(self, handler: BaseHTTPRequestHandler) -> dict[str, Any] | None:
@@ -169,21 +190,25 @@ class Gateway:
             if not self.registry.list_users():
                 return {"id": None, "status": "active", "role": "legacy"}
             return None
-        session = self.registry.get_session(token_hash(token))
+        session = self.registry.get_session(token_hash(token), IDLE_SECONDS)
         if not session:
             return None
         user = self.registry.get_user(session["user_id"])
         return user if user and user.get("status") == "active" else None
 
     def preview_target(self, thread: dict[str, Any], item_id: str) -> tuple[str, str] | None:
-        if not self.supervisor.runtime or not thread.get("codex_thread_id"):
+        if thread.get("user_id"):
+            runtime = self.supervisor.runtimes.get(thread["user_id"])
+        else:
+            runtime = self.supervisor.runtime
+        if not runtime or not runtime.healthy() or not thread.get("codex_thread_id"):
             return None
         cursor = None
         for _ in range(5):
             params = {"threadId": thread["codex_thread_id"], "limit": 200, "sortDirection": "desc"}
             if cursor:
                 params["cursor"] = cursor
-            page = self.supervisor.runtime.request("thread/items/list", params)
+            page = runtime.request("thread/items/list", params)
             for entry in page.get("data", []):
                 item = entry.get("item", {})
                 if item.get("id") == item_id:
@@ -254,11 +279,14 @@ class Gateway:
                     return
                 if path == "/healthz":
                     from .protocol import PROTOCOL
+                    runtimes = [item for item in (gateway.supervisor.runtime, *gateway.supervisor.runtimes.values()) if item]
+                    unhealthy = [item for item in runtimes if not item.healthy()]
+                    runtime_error = gateway.supervisor.runtime_error or next((item._reader_error for item in unhealthy if item._reader_error), None)
                     self._json(200, {
                         "ok": True,
                         "version": __version__,
-                        "runtime": gateway.supervisor.runtime is not None and gateway.supervisor.runtime.healthy(),
-                        "runtimeError": gateway.supervisor.runtime_error or (gateway.supervisor.runtime._reader_error if gateway.supervisor.runtime else None),
+                        "runtime": runtime_error is None and not unhealthy,
+                        "runtimeError": runtime_error,
                         "automationError": gateway.automations.last_error if gateway.automations else None,
                         "codexBin": gateway.supervisor.codex_bin,
                         "protocol": PROTOCOL,
@@ -279,6 +307,20 @@ class Gateway:
                 if path == "/api/v1/projects":
                     self._json(200, {"data": gateway.registry.list_projects(user.get("id"))})
                     return
+                if path.startswith("/api/v1/projects/") and path.endswith("/delete-preview"):
+                    project_id = path.split("/")[4]
+                    try:
+                        self._json(200, gateway.supervisor.delete_preview("project", project_id, user.get("id")))
+                    except ValueError:
+                        self._json(404, {"error": "project not found"})
+                    return
+                if path.startswith("/api/v1/projects/") and path.endswith("/dirs"):
+                    project_id = path.split("/")[4]
+                    if not user.get("id") or not gateway.registry.get_project(project_id, user["id"]):
+                        self._json(404, {"error": "project not found"})
+                        return
+                    self._json(200, {"data": gateway.registry.list_project_dirs(user["id"], project_id)})
+                    return
                 if path == "/api/v1/automations":
                     self._json(200, {"data": gateway.registry.list_automations(user["id"])})
                     return
@@ -288,8 +330,30 @@ class Gateway:
                     if not automation:
                         self._json(404, {"error": "automation not found"})
                         return
+                    owner_id = automation.get("user_id") or user.get("id")
+                    access = gateway.registry.automation_access(automation["id"], owner_id) if owner_id else {"directories": [], "hosts": []}
                     self._json(200, {"automation": automation,
-                                     "runs": gateway.registry.list_automation_runs(automation["id"])})
+                                     "runs": gateway.registry.list_automation_runs(automation["id"]),
+                                     "access": access})
+                    return
+                if path == "/api/v1/skills":
+                    if not user.get("id"):
+                        self._json(404, {"error": "not found"})
+                        return
+                    self._json(200, {"data": gateway.registry.list_user_skills(user["id"])})
+                    return
+                if path == "/api/v1/model-config":
+                    if not user.get("id"):
+                        self._json(404, {"error": "not found"})
+                        return
+                    providers = [public_provider(row) for row in gateway.registry.list_model_providers(user["id"])]
+                    self._json(200, {"providers": providers, "tiers": gateway.registry.user_tiers(user["id"])})
+                    return
+                if path == "/api/v1/remote-hosts":
+                    if not user.get("id"):
+                        self._json(404, {"error": "not found"})
+                        return
+                    self._json(200, {"data": gateway.registry.list_remote_hosts(user["id"])})
                     return
                 if path.startswith("/api/v1/automation-runs/"):
                     run = gateway.registry.get_automation_run(path.rsplit("/", 1)[-1])
@@ -303,6 +367,12 @@ class Gateway:
                     if not thread or (user.get("id") is not None and thread.get("user_id") != user["id"]):
                         self._json(404, {"error": "thread not found"})
                         return
+                    if len(parts) == 6 and parts[5] == "delete-preview":
+                        try:
+                            self._json(200, gateway.supervisor.delete_preview("thread", thread_id, user.get("id")))
+                        except ValueError:
+                            self._json(404, {"error": "thread not found"})
+                        return
                     if len(parts) == 6 and parts[5] == "goal":
                         self._json(200, {"goal": gateway.supervisor.get_goal(thread_id)})
                         return
@@ -310,20 +380,27 @@ class Gateway:
                         workspace = Path(thread["workspace"]).resolve()
                         relative = unquote("/".join(parts[6:]))
                         target = (workspace / relative).resolve()
-                        allowed_suffixes = {".html", ".htm", ".css", ".js", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".woff", ".woff2", ".ttf", ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".csv", ".txt", ".md", ".json", ".zip"}
-                        if not target.is_relative_to(workspace) or not target.is_file() or target.suffix.lower() not in allowed_suffixes:
+                        if not target.is_relative_to(workspace) or not target.is_file():
                             self._json(404, {"error": "asset unavailable"})
                             return
-                        if target.stat().st_size > 10 * 1024 * 1024:
+                        if target.stat().st_size > 25 * 1024 * 1024:
                             self._json(413, {"error": "asset is too large"})
                             return
-                        content = target.read_bytes()
+                        if query.get("view", [""])[0] == "page" and target.suffix.lower() in {".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx"}:
+                            page = render_office_html(target)
+                            if page is None:
+                                self._json(415, {"error": "preview unavailable"})
+                                return
+                            content = f"<!doctype html><meta charset=\"utf-8\"><body>{page}</body>".encode()
+                            media_type = "text/html; charset=utf-8"
+                        else:
+                            content = target.read_bytes()
+                            media_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
                         self.send_response(200)
-                        self.send_header("Content-Type", mimetypes.guess_type(str(target))[0] or "application/octet-stream")
+                        self.send_header("Content-Type", media_type)
                         self.send_header("Content-Security-Policy", self._workspace_preview_csp())
                         self.send_header("X-Content-Type-Options", "nosniff")
-                        if relative.startswith("attachments/") and target.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp", ".gif"}:
-                            self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{quote(target.name)}")
+                        self.send_header("Content-Disposition", "inline")
                         self.send_header("Content-Length", str(len(content)))
                         self.end_headers()
                         self.wfile.write(content)
@@ -377,7 +454,12 @@ class Gateway:
                         self._json(200, {"data": gateway.registry.events(thread_id, after, epoch), "streamEpoch": 1, "head": head, "requiresSnapshot": epoch != 1 or after > head})
                         return
                     if len(parts) == 6 and parts[5] == "history":
-                        if not gateway.supervisor.runtime or not thread.get("codex_thread_id"):
+                        try:
+                            runtime = gateway.supervisor._runtime_for_thread(thread) if thread.get("user_id") else gateway.supervisor.runtime
+                        except Exception:
+                            self._json(503, {"error": "native history unavailable"})
+                            return
+                        if not runtime or not runtime.healthy() or not thread.get("codex_thread_id"):
                             self._json(503, {"error": "native history unavailable"})
                             return
                         kind = query.get("kind", ["items"])[0]
@@ -395,7 +477,7 @@ class Gateway:
                         if kind == "turns":
                             params["itemsView"] = "summary"
                         try:
-                            self._json(200, gateway.supervisor.runtime.request(f"thread/{kind}/list", params))
+                            self._json(200, runtime.request(f"thread/{kind}/list", params))
                         except Exception as exc:
                             self._json(502, {"error": str(exc)})
                         return
@@ -464,10 +546,21 @@ class Gateway:
                 try:
                     if self.path == "/api/v1/auth/login":
                         body = self._body()
-                        account = gateway.registry.get_user_by_username(str(body.get("username", "")))
-                        if not account or account.get("status") != "active" or not verify_password(str(body.get("password", "")), account["password_hash"]):
+                        username = str(body.get("username", ""))[:64]
+                        source = self.client_address[0]
+                        if gateway.registry.login_limited(username, source, LOGIN_LIMIT, LOGIN_WINDOW_SECONDS):
+                            self._json(429, {"error": "invalid credentials"}, close=True)
+                            return
+                        account = gateway.registry.get_user_by_username(username)
+                        password = str(body.get("password", ""))
+                        accepted = bool(account and account.get("status") == "active" and verify_password(password, account["password_hash"]))
+                        gateway.registry.record_login_attempt(username, source, accepted)
+                        if not accepted:
                             self._json(401, {"error": "invalid credentials"}, close=True)
                             return
+                        if needs_rehash(account["password_hash"]):
+                            gateway.registry.set_password_hash(account["id"], hash_password(password))
+                            account = gateway.registry.get_user(account["id"]) or account
                         token = new_token()
                         gateway.registry.create_session(str(uuid.uuid4()), token_hash(token), account["id"], session_expiry())
                         self.send_response(200)
@@ -486,9 +579,6 @@ class Gateway:
                         if token: gateway.registry.revoke_session(token_hash(token))
                         self.send_response(204); self.send_header("Set-Cookie", "aicenter_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"); self.end_headers()
                         return
-                    user = self._user()
-                    if user is None:
-                        return
                     if self.path.startswith("/api/v1/webhooks/"):
                         if not gateway.automations:
                             self._json(503, {"error": "automation scheduler unavailable"})
@@ -503,6 +593,9 @@ class Gateway:
                         runs = gateway.automations.receive_event(source, external_id, event_key, payload, digest)
                         self._json(202, {"source": source, "externalId": external_id,
                                          "runs": [{"id": run["id"], "status": run["status"]} for run in runs]})
+                        return
+                    user = self._user()
+                    if user is None:
                         return
                     path = urlsplit(self.path).path
                     body = self._body(MAX_COMMAND_BODY if path in {"/api/v1/commands", "/commands"} else MAX_JSON_BODY)
@@ -556,21 +649,62 @@ class Gateway:
                         if not gateway.registry.get_project(project_id, user["id"]):
                             raise ValueError("project not found")
                         threads = [thread for thread in gateway.registry.list_threads(include_archived=True, user_id=user["id"])["data"] if thread.get("project_id") == project_id and not thread.get("archived")]
-                        if any(thread["status"] == "running" for thread in threads):
-                            raise ConflictError("project contains a running chat")
+                        blocked = next((gateway.supervisor._blocking_status(thread, include_unknown=False) for thread in threads if gateway.supervisor._blocking_status(thread, include_unknown=False)), None)
+                        if blocked:
+                            raise ConflictError(f"project contains a {blocked} chat")
                         if any(thread.get("automation_id") or thread.get("automation_run_id") for thread in threads):
                             raise ConflictError("project contains an Automation chat that cannot be archived here")
                         results = [gateway.supervisor.archive_thread(thread["id"], True) for thread in threads]
                         self._json(200, {"archived": len(results)})
                         return
+                    if len(parts) == 6 and parts[:4] == ["", "api", "v1", "projects"] and parts[5] == "dirs":
+                        if not user.get("id") or not gateway.registry.get_project(parts[4], user["id"]):
+                            self._json(404, {"error": "project not found"})
+                            return
+                        if str(body.get("path", "")).strip():
+                            created = gateway.registry.add_project_dir(user["id"], parts[4], str(body.get("label", "")), str(body.get("path", "")), str(body.get("mode", "rw")))
+                        else:
+                            created = gateway.registry.create_project_dir(user["id"], parts[4], str(body.get("label", "")), str(body.get("mode", "rw")))
+                        self._json(201, created)
+                        return
                     if len(parts) == 6 and parts[:4] == ["", "api", "v1", "threads"] and parts[5] in {"archive", "unarchive"}:
+                        thread = gateway.registry.get_thread(parts[4], user.get("id")) if user.get("id") else gateway.registry.get_thread(parts[4])
+                        if not thread:
+                            self._json(404, {"error": "thread not found"})
+                            return
                         result = gateway.supervisor.archive_thread(parts[4], parts[5] == "archive")
                         self._json(200, result)
+                        return
+                    if path == "/api/v1/skills":
+                        if not user.get("id"):
+                            raise ValueError("user skills require an account")
+                        self._json(201, gateway.registry.create_user_skill(user["id"], str(body.get("name", "")), str(body.get("description", "")), str(body.get("instructions", "")), gateway.root))
+                        return
+                    if path == "/api/v1/model-providers":
+                        if not user.get("id") or gateway.secrets is None:
+                            raise ValueError("model configuration is unavailable")
+                        self._json(201, save_user_provider(gateway.registry, gateway.secrets, user["id"], body))
+                        return
+                    if len(parts) == 5 and parts[:4] == ["", "api", "v1", "model-providers"]:
+                        if not user.get("id") or gateway.secrets is None:
+                            raise ValueError("model configuration is unavailable")
+                        self._json(200, save_user_provider(gateway.registry, gateway.secrets, user["id"], body, parts[4]))
+                        return
+                    if path == "/api/v1/model-tiers":
+                        if not user.get("id"):
+                            raise ValueError("model configuration is unavailable")
+                        self._json(200, {"tiers": save_user_tiers(gateway.registry, user["id"], body)})
+                        return
+                    if path == "/api/v1/remote-hosts":
+                        if not user.get("id"):
+                            raise ValueError("remote hosts require an account")
+                        self._json(201, gateway.registry.create_remote_host(user["id"], **validate_remote_host(body)))
                         return
                     if self.path == "/api/v1/automations":
                         if not gateway.automations:
                             self._json(503, {"error": "automation scheduler unavailable"})
                             return
+                        body.pop("user_id", None)
                         self._json(201, gateway.automations.create({**body, "user_id": user["id"]}))
                         return
                     if self.path.startswith("/api/v1/automations/"):
@@ -578,43 +712,72 @@ class Gateway:
                             self._json(503, {"error": "automation scheduler unavailable"})
                             return
                         parts = self.path.split("/")
+                        owner_id = user.get("id")
+                        if owner_id and not gateway.registry.get_automation(parts[4], owner_id):
+                            self._json(404, {"error": "automation not found"})
+                            return
                         if len(parts) == 6 and parts[5] == "run":
-                            result = gateway.automations.run_now(parts[4])
+                            result = gateway.automations.run_now(parts[4], user_id=owner_id)
                             self._json(202 if result["status"] == "accepted" else 409, result)
                             return
                         if len(parts) == 6 and parts[5] == "enabled":
-                            self._json(200, gateway.automations.set_enabled(parts[4], body.get("enabled")))
+                            self._json(200, gateway.automations.set_enabled(parts[4], body.get("enabled"), user_id=owner_id))
                             return
                         if len(parts) == 6 and parts[5] == "archive":
-                            self._json(200, gateway.automations.archive(parts[4]))
+                            self._json(200, gateway.automations.archive(parts[4], user_id=owner_id))
+                            return
+                        if len(parts) == 6 and parts[5] == "access":
+                            if not owner_id:
+                                raise ValueError("directory and host allowlists require an account")
+                            updated = gateway.automations.bind_access(parts[4], owner_id, body.get("directories") or [], body.get("hosts") or [])
+                            self._json(200, {"automation": updated, "access": gateway.registry.automation_access(updated["id"], owner_id)})
                             return
                     if self.path.startswith("/api/v1/commands/") and self.path.endswith("/disposition"):
                         command_id = self.path.split("/")[4]
+                        command = gateway.registry.get_command(command_id)
+                        if user.get("id"):
+                            thread = gateway.registry.get_thread(command["thread_id"], user["id"]) if command and command.get("thread_id") else None
+                            if not thread:
+                                self._json(404, {"error": "not found"})
+                                return
                         self._json(200, gateway.supervisor.disposition(command_id, body))
                         return
                     if self.path.startswith("/api/v1/threads/") and self.path.endswith("/children"):
                         thread_id = self.path.split("/")[4]
+                        if user.get("id") and not gateway.registry.get_thread(thread_id, user["id"]):
+                            self._json(404, {"error": "thread not found"})
+                            return
                         self._json(202, gateway.supervisor.create_child(thread_id, body))
                         return
                     if self.path.startswith("/api/v1/threads/") and self.path.endswith("/cancel"):
                         thread_id = self.path.split("/")[4]
+                        if user.get("id") and not gateway.registry.get_thread(thread_id, user["id"]):
+                            self._json(404, {"error": "thread not found"})
+                            return
                         self._json(200, gateway.supervisor.cancel_parent(thread_id))
                         return
                     if self.path.startswith("/api/v1/threads/") and self.path.endswith("/interrupt"):
                         thread_id = self.path.split("/")[4]
+                        if user.get("id") and not gateway.registry.get_thread(thread_id, user["id"]):
+                            self._json(404, {"error": "thread not found"})
+                            return
                         self._json(202, gateway.supervisor.interrupt(thread_id, body))
                         return
                     if self.path.startswith("/api/v1/requests/") and self.path.endswith(("/resolve", "/response")):
                         pending_id = self.path.split("/")[4]
                         pending = gateway.registry.pending(pending_id)
-                        if not pending:
+                        pending_thread = gateway.registry.get_thread(pending["thread_id"]) if pending and pending.get("thread_id") else None
+                        if not pending or (user.get("id") and (not pending_thread or pending_thread.get("user_id") != user["id"])):
                             raise ValueError("request not found")
-                        runtime = gateway.supervisor.runtime
+                        if pending_thread and pending_thread.get("user_id"):
+                            runtime = gateway.supervisor.runtimes.get(pending_thread["user_id"])
+                        else:
+                            runtime = gateway.supervisor.runtime
                         if not runtime or not runtime.healthy() or runtime.runtime_id != pending["runtime_id"]:
                             gateway.registry.finish_pending(pending_id, "expired")
                             self._json(409, {"error": "the original runtime request is no longer available"})
                             return
-                        result = response_for(pending, gateway.registry.get_thread(pending["thread_id"]) if pending["thread_id"] else None, body.get("action", ""), body.get("content"))
+                        result = response_for(pending, pending_thread, body.get("action", ""), body.get("content"))
                         claimed = gateway.registry.claim_pending(pending_id, result, runtime.runtime_id)
                         if not claimed:
                             self._json(409, {"error": "request was already answered"})
@@ -628,10 +791,27 @@ class Gateway:
                         self._json(200, claimed)
                         return
                     if self.path == "/api/v1/remote/operations":
+                        if user.get("id"):
+                            host = gateway.registry.get_remote_host_by_label(user["id"], str(body.get("host", "")))
+                            if not host or host.get("status") != "active":
+                                raise ValueError("host is not registered")
+                            if body.get("operation") not in host["allowed_operations"]:
+                                raise PermissionError("operation is outside the registered host allowlist")
+                            if body.get("threadId") and not gateway.registry.get_thread(body["threadId"], user["id"]):
+                                self._json(404, {"error": "thread not found"})
+                                return
+                            if str(body.get("host")) not in gateway.remote.allowed_hosts:
+                                raise PermissionError("host connector is not available on this server")
                         self._json(202, gateway.remote.create(body["host"], body["operation"], body.get("parameters", {}), body.get("threadId")))
                         return
                     if self.path.startswith("/api/v1/remote/operations/") and self.path.endswith("/approve"):
                         operation_id = self.path.split("/")[5]
+                        operation = gateway.registry.operation(operation_id)
+                        if user.get("id"):
+                            thread = gateway.registry.get_thread(operation["thread_id"], user["id"]) if operation and operation.get("thread_id") else None
+                            if not thread:
+                                self._json(404, {"error": "not found"})
+                                return
                         self._json(200, gateway.remote.approve(operation_id, bool(body.get("accepted"))))
                         return
                     if self.path == "/api/v1/voice/transcribe":
@@ -651,7 +831,8 @@ class Gateway:
                         if not voice or not text:
                             self._json(400, {"error": "a non-empty transcription is required before submitting a voice command"})
                             return
-                        payload = {**body, "text": text, "source": "voice", "related_voice_id": voice_id}
+                        payload = {key: value for key, value in body.items() if key != "user_id"}
+                        payload.update({"text": text, "source": "voice", "related_voice_id": voice_id, "user_id": user.get("id")})
                         result = gateway.supervisor.submit(payload)
                         gateway.registry.update_voice(voice_id, transcript=text, status="submitted", command_id=result["id"])
                         self._json(202, result)
@@ -725,10 +906,40 @@ class Gateway:
                     return
                 parsed = urlsplit(self.path)
                 parts = parsed.path.split("/")
+                if len(parts) == 5 and parts[:4] == ["", "api", "v1", "model-providers"]:
+                    if not user.get("id") or gateway.secrets is None:
+                        self._json(404, {"error": "not found"})
+                        return
+                    try:
+                        deleted = delete_user_provider(gateway.registry, gateway.secrets, user["id"], parts[4])
+                    except ValueError as exc:
+                        status = 409 if "某一档" in str(exc) else 404 if "not found" in str(exc) else 400
+                        self._json(status, {"error": str(exc)})
+                        return
+                    self._json(200, deleted)
+                    return
+                if len(parts) == 5 and parts[:4] == ["", "api", "v1", "skills"]:
+                    if not user.get("id"):
+                        self._json(404, {"error": "not found"})
+                        return
+                    deleted_skill = gateway.registry.delete_user_skill(user["id"], unquote(parts[4]), gateway.root)
+                    if not deleted_skill:
+                        self._json(404, {"error": "not found"})
+                        return
+                    self._json(200, deleted_skill)
+                    return
                 if len(parts) == 5 and parts[:4] == ["", "api", "v1", "projects"]:
                     if not gateway.registry.get_project(parts[4], user["id"]): self._json(404, {"error": "project not found"}); return
+                    if gateway.registry.project_delete_blocked(parts[4]):
+                        self._json(409, {"error": "project is referenced by an active or unknown Automation"})
+                        return
                     permanent = parse_qs(parsed.query).get("permanent", ["0"])[0] == "1"
-                    project = gateway.supervisor.delete_project(parts[4]) if permanent else gateway.registry.remove_project(parts[4])
+                    try:
+                        project = gateway.supervisor.delete_project(parts[4]) if permanent else gateway.registry.remove_project(parts[4])
+                    except ValueError as exc:
+                        status = 409 if "active or unknown" in str(exc) else 400
+                        self._json(status, {"error": str(exc)})
+                        return
                     if not project:
                         self._json(404, {"error": "project not found"})
                         return
@@ -783,7 +994,7 @@ class Gateway:
                 self.send_header("Sec-WebSocket-Accept", accept)
                 self.end_headers()
                 sock = self.connection
-                gateway.events.add(sock)
+                gateway.events.add(sock, user.get("id"))
                 def read_exact(size: int) -> bytes:
                     data = b""
                     while len(data) < size:

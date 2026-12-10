@@ -604,6 +604,25 @@ class RegistryTests(unittest.TestCase):
             self.assertNotIn(str(root / "workspaces" / "automation" / "two"), automation_fs)
             with self.assertRaises(ValueError):
                 profile.permission_config(str(automation_work), root, str(root / "workspaces" / "automation" / "two" / "env"))
+            user_chat = root / "users" / "alice" / "workspaces" / "chats" / "c1"
+            user_chat.mkdir(parents=True)
+            user_fs = profile.permission_config(str(user_chat), root)["permissions"]["aicenter_workspace"]["filesystem"]
+            self.assertEqual(user_fs[str(user_chat.resolve())], "write")
+            self.assertEqual(user_fs[str((root / "users").resolve())], "deny")
+            self.assertEqual(user_fs[str((root / "codex" / "users" / "alice" / "tmp").resolve())], "read")
+            self.assertNotIn(str((root / "users" / "alice" / "codex-home").resolve()), user_fs)
+            self.assertNotIn(str((root / "users" / "alice" / "secrets").resolve()), user_fs)
+            from aicenter.profiles import runtime_codex_home
+            legacy = root / "users" / "alice" / "codex-home"
+            legacy.mkdir(parents=True)
+            (legacy / "config.toml").write_text('model = "x"\n', encoding="utf-8")
+            moved = runtime_codex_home(root, "alice")
+            self.assertEqual(moved, (root / "codex" / "users" / "alice").resolve())
+            self.assertTrue(legacy.is_symlink())
+            self.assertTrue((moved / "config.toml").is_file())
+            self.assertEqual(runtime_codex_home(root, "alice"), moved)
+            with self.assertRaises(ValueError):
+                profile.permission_config(str(root / "users" / "alice" / "secrets"), root)
 
     def test_event_hub_drops_slow_client_without_blocking(self):
         class SlowSocket:
@@ -902,6 +921,376 @@ class RegistryTests(unittest.TestCase):
             finally:
                 os.environ.pop("TEST_AICENTER_KEY", None)
                 if old is not None: os.environ["TEST_AICENTER_KEY"] = old
+
+
+class UserBoundaryTests(unittest.TestCase):
+    def test_owner_routes_skills_quota_and_frozen_allowlist(self):
+        from aicenter.auth import hash_password
+        from aicenter.app_server import AppServerError
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            registry = Registry(root / "registry.db")
+            supervisor = Supervisor(registry, root, "missing-codex")
+            manager = AutomationManager(registry, supervisor, root)
+            manager._launch_async = lambda run_id: None
+            alice = registry.create_user("alice", "Alice", "user", hash_password("alice-password-1"))
+            bob = registry.create_user("bob", "Bob", "user", hash_password("bob-password-123"))
+            limited = registry.create_user("limited", "Limited", "user", hash_password("limited-password"), quota_bytes=32)
+            project = registry.create_project("Owned", user_id=alice["id"])
+            notes = root / "users" / alice["id"] / "workspaces" / "dirs" / "notes"
+            notes.mkdir(parents=True)
+            readonly = registry.add_project_dir(alice["id"], project["id"], "notes", str(notes), "ro")
+            review = registry.create_remote_host(alice["id"], "review-box", "review", "review.example", "review-ref", ["review_pr"])
+            thread = registry.create_thread(str(root / "users" / alice["id"] / "workspaces" / "chats" / "chat-a"), "code", user_id=alice["id"])
+            automation = manager.create({
+                "name": "Owned job", "cron": "0 3 * * *", "timezone": "UTC", "profile": "survey",
+                "action": "script", "script_id": "record_time", "user_id": alice["id"], "project_id": project["id"],
+                "directories": [{"dir_id": project["id"], "mode": "rw"}],
+                "hosts": [{"host_id": review["id"], "allowed_operations": ["review_pr"]}],
+            })
+            with self.assertRaises(ValueError):
+                manager.bind_access(automation["id"], alice["id"], [{"dir_id": readonly["id"], "mode": "rw"}], [])
+            with self.assertRaises(ValueError):
+                manager.bind_access(automation["id"], bob["id"], [], [])
+            from aicenter.automation import validate_remote_host
+            with self.assertRaises(ValueError):
+                validate_remote_host({"label": "bad-review", "connector_id": "review", "endpoint_ref": "review.example", "credential_ref": "review-ref", "allowed_operations": ["push_branch"]})
+            with self.assertRaises(ValueError):
+                validate_remote_host({"label": "loop", "connector_id": "developer", "endpoint_ref": "127.0.0.1", "credential_ref": "dev", "allowed_operations": ["push_branch"]})
+
+            run = manager.run_now(automation["id"], user_id=alice["id"])
+            self.assertEqual(run["definition"]["directories"][0]["label"], "default")
+            self.assertEqual(run["definition"]["hosts"][0]["credential_ref"], "review-ref")
+            self.assertTrue(str(run["workspace"]).endswith(f"users/{alice['id']}/workspaces/automation/{automation['id']}/work"))
+            manager.bind_access(automation["id"], alice["id"], [], [])
+            self.assertEqual(registry.get_automation_run(run["id"])["definition"]["directories"][0]["dir_id"], project["id"])
+            self.assertEqual(registry.automation_access(automation["id"], alice["id"])["directories"], [])
+            registry._execute("UPDATE users SET status='disabled' WHERE id=?", (alice["id"],))
+            with self.assertRaisesRegex(ValueError, "not active"):
+                manager.run_now(automation["id"], user_id=alice["id"])
+            registry._execute("UPDATE users SET status='active' WHERE id=?", (alice["id"],))
+
+            created_dir = registry.create_project_dir(alice["id"], project["id"], "资料", "ro")
+            self.assertTrue(Path(created_dir["path"]).is_dir())
+            self.assertTrue(created_dir["path"].endswith(f"users/{alice['id']}/workspaces/dirs/{created_dir['id']}"))
+            with self.assertRaisesRegex(ValueError, "already exists"):
+                registry.create_project_dir(alice["id"], project["id"], "资料", "rw")
+            with self.assertRaisesRegex(ValueError, "path separators"):
+                registry.create_project_dir(alice["id"], project["id"], "../secrets", "rw")
+            skill = registry.create_user_skill(alice["id"], "ship-notes", "Ship notes", "Check the release notes.", root)
+            self.assertTrue((root / "users" / alice["id"] / "codex-home" / "skills" / "ship-notes" / "SKILL.md").is_file())
+            self.assertEqual(skill["path"], "ship-notes/SKILL.md")
+            self.assertEqual(registry.list_user_skills(bob["id"]), [])
+            quota_project = registry.create_project("Quota", user_id=limited["id"])
+            (Path(quota_project["workspace"]) / "big.bin").write_bytes(b"x" * 64)
+            with self.assertRaisesRegex(ValueError, "quota"):
+                supervisor.submit({"text": "hello", "user_id": limited["id"]})
+            with self.assertRaisesRegex(ValueError, "quota"):
+                registry.create_user_skill(limited["id"], "too-big", "Nope", "instructions", root)
+
+            unknown = registry.create_command({"text": "pending", "thread_id": thread["id"], "user_id": alice["id"], "status": "queued"})
+            supervisor._ensure_thread = lambda command, profile: (_ for _ in ()).throw(AppServerError("previous app-server process for this CODEX_HOME is not confirmed stopped"))
+            self.assertEqual(supervisor.dispatch(unknown["id"])["status"], "unknown")
+
+            gateway = Gateway(root, registry, supervisor, RemoteManager(registry, {}), root, manager)
+            server = gateway.serve("127.0.0.1", 0)
+            worker = threading.Thread(target=server.serve_forever)
+            worker.start()
+            try:
+                origin = f"http://127.0.0.1:{server.server_port}"
+
+                def call(method, path, token=None, body=None):
+                    connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+                    headers = {"Origin": origin}
+                    payload = None
+                    if token:
+                        headers["Authorization"] = f"Bearer {token}"
+                    if body is not None:
+                        payload = json.dumps(body)
+                        headers["Content-Type"] = "application/json"
+                    connection.request(method, path, body=payload, headers=headers)
+                    response = connection.getresponse()
+                    data = response.read()
+                    status = response.status
+                    connection.close()
+                    return status, json.loads(data or b"{}")
+
+                self.assertEqual(call("POST", "/api/v1/projects", body={"title": "nope"})[0], 401)
+                alice_token = call("POST", "/api/v1/auth/login", body={"username": "alice", "password": "alice-password-1"})[1]["token"]
+                bob_token = call("POST", "/api/v1/auth/login", body={"username": "bob", "password": "bob-password-123"})[1]["token"]
+                self.assertEqual(call("POST", f"/api/v1/threads/{thread['id']}/archive", bob_token, {})[0], 404)
+                self.assertFalse(registry.get_thread(thread["id"])["archived"])
+                self.assertEqual(call("POST", f"/api/v1/threads/{thread['id']}/archive", alice_token, {})[0], 200)
+                self.assertEqual(call("POST", f"/api/v1/automations/{automation['id']}/run", bob_token, {})[0], 404)
+                self.assertEqual(call("GET", "/api/v1/skills", bob_token)[1]["data"], [])
+                self.assertEqual(call("GET", "/api/v1/skills", alice_token)[1]["data"][0]["name"], "ship-notes")
+                self.assertEqual(call("POST", "/api/v1/commands/missing/disposition", bob_token, {"action": "abandon"})[0], 404)
+            finally:
+                server.shutdown()
+                server.server_close()
+                worker.join()
+                registry.db.close()
+
+    def test_user_model_secret_is_frozen_and_not_shared(self):
+        from aicenter.auth import hash_password
+        import aicenter.models as model_module
+        from aicenter.models import SecretStore, migrate_service_model, model_process_env, runtime_environment, scrub_process_model_env
+        from urllib.parse import urlsplit
+
+        real_validate = model_module.validate_model_base_url
+
+        def validate(url, resolve=None):
+            host = urlsplit(url).hostname or ""
+            if host == "api.deepseek.com":
+                return real_validate(url, lambda _host: ["1.1.1.1"])
+            return real_validate(url, resolve)
+
+        model_module.validate_model_base_url = validate
+        try:
+            self._run_model_secret_case(hash_password, SecretStore, migrate_service_model, model_process_env, runtime_environment, scrub_process_model_env)
+        finally:
+            model_module.validate_model_base_url = real_validate
+
+    def _run_model_secret_case(self, hash_password, SecretStore, migrate_service_model, model_process_env, runtime_environment, scrub_process_model_env):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            registry = Registry(root / "registry.db")
+            store = SecretStore(root, root / "master.key")
+            supervisor = Supervisor(registry, root, "missing-codex")
+            supervisor.secrets = store
+            alice = registry.create_user("alice", "Alice", "user", hash_password("alice-password-1"))
+            bob = registry.create_user("bob", "Bob", "user", hash_password("bob-password-123"))
+            gateway = Gateway(root, registry, supervisor, RemoteManager(registry, {}), root)
+            gateway.secrets = store
+            server = gateway.serve("127.0.0.1", 0)
+            worker = threading.Thread(target=server.serve_forever)
+            worker.start()
+            try:
+                origin = f"http://127.0.0.1:{server.server_port}"
+
+                def call(method, path, token=None, body=None):
+                    connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+                    headers = {"Origin": origin}
+                    payload = None
+                    if token:
+                        headers["Authorization"] = f"Bearer {token}"
+                    if body is not None:
+                        payload = json.dumps(body)
+                        headers["Content-Type"] = "application/json"
+                    connection.request(method, path, body=payload, headers=headers)
+                    response = connection.getresponse()
+                    data = response.read()
+                    status = response.status
+                    connection.close()
+                    return status, json.loads(data or b"{}"), data.decode()
+
+                alice_token = call("POST", "/api/v1/auth/login", body={"username": "alice", "password": "alice-password-1"})[1]["token"]
+                bob_token = call("POST", "/api/v1/auth/login", body={"username": "bob", "password": "bob-password-123"})[1]["token"]
+                secret = "alice-model-secret"
+                status, created, raw = call("POST", "/api/v1/model-providers", alice_token, {
+                    "display_name": "DeepSeek", "base_url": "https://api.deepseek.com/v1", "model": "deepseek-flash", "secret": secret,
+                })
+                self.assertEqual(status, 201)
+                self.assertNotIn(secret, raw)
+                self.assertNotIn("secret_ref", raw)
+                self.assertEqual(call("POST", "/api/v1/model-providers", bob_token, {
+                    "display_name": "Loop", "base_url": "https://127.0.0.1/v1", "model": "x", "secret": secret,
+                })[0], 400)
+                self.assertEqual(call("POST", f"/api/v1/model-providers/{created['id']}", bob_token, {
+                    "display_name": "DeepSeek", "base_url": "https://api.deepseek.com/v1", "model": "other",
+                })[0], 400)
+                tiers = {tier: {"primary_provider_id": created["id"]} for tier in ("tier_planner", "tier_coder_bulk", "tier_fast_iot", "tier_reviewer")}
+                self.assertEqual(call("POST", "/api/v1/model-tiers", alice_token, {"tiers": tiers})[0], 200)
+                config_text = (root / "users" / alice["id"] / "codex-home" / "config.toml").read_text()
+                self.assertNotIn(secret, config_text)
+                self.assertIn("env_key", config_text)
+                visible = call("GET", "/api/v1/model-config", bob_token)[2]
+                self.assertNotIn(created["id"], visible)
+                self.assertNotIn(secret, visible)
+                with self.assertRaisesRegex(ValueError, "not configured"):
+                    supervisor.submit({"text": "hello", "user_id": bob["id"], "model": "client-picked"})
+                command = supervisor.submit({"text": "hello", "user_id": alice["id"], "model": "client-picked", "secret": secret})
+                self.assertEqual(command["model"], "deepseek-flash")
+                self.assertEqual(command["tier"], "tier_planner")
+                self.assertNotIn(secret, json.dumps(command))
+                call("POST", f"/api/v1/model-providers/{created['id']}", alice_token, {
+                    "display_name": "DeepSeek", "base_url": "https://api.deepseek.com/v1", "model": "deepseek-pro", "secret": "rotated-alice-secret",
+                })
+                self.assertEqual(registry.get_command(command["id"])["model"], "deepseek-flash")
+                later = supervisor.submit({"text": "next", "user_id": alice["id"]})
+                self.assertEqual(later["model"], "deepseek-pro")
+                os.environ["DEEPSEEK_API_KEY"] = "global-model-secret"
+                alice_env = runtime_environment(model_process_env(registry, store, alice["id"]))
+                bob_env = runtime_environment(model_process_env(registry, store, bob["id"]))
+                self.assertNotIn("global-model-secret", alice_env.values())
+                self.assertEqual(alice_env["AICENTER_MODEL_" + created["id"].replace("-", "")[:12].upper()], "rotated-alice-secret")
+                self.assertNotIn("rotated-alice-secret", bob_env.values())
+                self.assertNotIn("DEEPSEEK_API_KEY", bob_env)
+                second_status, second, second_raw = call("POST", "/api/v1/model-providers", alice_token, {
+                    "display_name": "备用", "base_url": "https://api.deepseek.com/v1", "model": "deepseek-chat", "secret": secret,
+                })
+                self.assertEqual(second_status, 201)
+                self.assertNotIn(secret, second_raw)
+                listed = call("GET", "/api/v1/model-config", alice_token)[1]
+                self.assertEqual({item["model"] for item in listed["providers"]}, {"deepseek-pro", "deepseek-chat"})
+                removed = call("DELETE", f"/api/v1/model-providers/{second['id']}", alice_token)
+                self.assertEqual(removed[0], 200)
+                config_text = (root / "users" / alice["id"] / "codex-home" / "config.toml").read_text()
+                self.assertNotIn("[model_providers.provider]", config_text)
+                self.assertIn("[model_providers.deepseek]", config_text)
+                blocked = call("DELETE", f"/api/v1/model-providers/{created['id']}", alice_token)
+                self.assertEqual(blocked[0], 409)
+                self.assertEqual(call("DELETE", f"/api/v1/model-providers/{created['id']}", bob_token)[0], 404)
+                self.assertEqual(registry.get_model_provider(alice["id"], created["id"])["model"], "deepseek-pro")
+            finally:
+                os.environ.pop("DEEPSEEK_API_KEY", None)
+                server.shutdown()
+                server.server_close()
+                worker.join()
+                registry.db.close()
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            registry = Registry(root / "registry.db")
+            store = SecretStore(root, root / "master.key")
+            admin = registry.create_user("admin", "Admin", "admin", hash_password("admin-password-1"))
+            config = root / "codex" / "default" / "config.toml"
+            config.parent.mkdir(parents=True)
+            config.write_text('model = "deepseek-flash"\nmodel_provider = "deepseek"\n\n[model_providers.deepseek]\nname = "DeepSeek"\nbase_url = "https://api.deepseek.com/v1"\nenv_key = "DEEPSEEK_API_KEY"\nrequires_openai_auth = false\nwire_api = "responses"\n')
+            os.environ["DEEPSEEK_API_KEY"] = "service-model-secret"
+            try:
+                self.assertTrue(migrate_service_model(registry, store, root))
+                copied = (root / "users" / admin["id"] / "codex-home" / "config.toml").read_text()
+                self.assertNotIn("service-model-secret", copied)
+                self.assertIn('model = "deepseek-flash"', copied)
+                scrub_process_model_env()
+                self.assertNotIn("DEEPSEEK_API_KEY", os.environ)
+                restored = runtime_environment(model_process_env(registry, store, admin["id"]))
+                self.assertEqual(restored.get("DEEPSEEK_API_KEY"), "service-model-secret")
+            finally:
+                os.environ.pop("DEEPSEEK_API_KEY", None)
+                registry.db.close()
+
+
+class RemainingGapTests(unittest.TestCase):
+    def test_detach_is_one_way_and_active_work_blocks_cleanup(self):
+        from aicenter.auth import hash_password
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            registry = Registry(root / "registry.db")
+            user = registry.create_user("owner", "Owner", "user", hash_password("owner-password-1"))
+            project = registry.create_project("Work", user_id=user["id"])
+            other = registry.create_project("Other", user_id=user["id"])
+            thread = registry.create_thread(project["workspace"], "code", title="Chat", project_id=project["id"], user_id=user["id"])
+            supervisor = Supervisor(registry, root, "codex")
+            with self.assertRaisesRegex(ValueError, "detached"):
+                supervisor.move_thread(thread["id"], other["id"])
+            registry.update_thread(thread["id"], status="running")
+            with self.assertRaises(ConflictError):
+                supervisor.move_thread(thread["id"], None)
+            preview = supervisor.delete_preview("thread", thread["id"], user["id"])
+            self.assertEqual(preview["blocker"], "running")
+            self.assertNotIn("secret", json.dumps(preview))
+            registry.update_thread(thread["id"], status="idle")
+            registry.create_command({"text": "done", "thread_id": thread["id"], "status": "submitted"})
+            self.assertIsNone(supervisor.delete_preview("thread", thread["id"], user["id"])["blocker"])
+            moved = supervisor.move_thread(thread["id"], None)
+            self.assertIsNone(moved["project_id"])
+            self.assertIn(f"/users/{user['id']}/workspaces/chats/", moved["workspace"])
+            self.assertTrue(Path(moved["workspace"]).is_dir())
+            registry.db.close()
+
+    def test_same_skill_name_is_rejected_and_sessions_follow_the_account(self):
+        import base64
+        from aicenter.auth import hash_password, needs_rehash, new_token, token_hash, verify_password
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            registry = Registry(root / "registry.db")
+            user = registry.create_user("owner", "Owner", "user", hash_password("owner-password-1"))
+            project = registry.create_project("Work", user_id=user["id"])
+            skill = Path(project["workspace"]) / "skills" / "same" / "SKILL.md"
+            skill.parent.mkdir(parents=True)
+            skill.write_text("---\nname: same\n---\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "project skill"):
+                registry.create_user_skill(user["id"], "same", "A project skill", "Do the project task.", root)
+            token = new_token()
+            registry.create_session("session-1", token_hash(token), user["id"], time.time() + 3600)
+            registry.disable_user(user["id"])
+            self.assertIsNone(registry.get_session(token_hash(token)))
+            runtime = type("Runtime", (), {"last_used_at": time.monotonic(), "stopped": False, "healthy": lambda self: True, "stop": lambda self: setattr(self, "stopped", True)})()
+            supervisor = Supervisor(registry, root, "codex")
+            supervisor.runtimes[user["id"]] = runtime
+            supervisor._reap_once()
+            self.assertTrue(runtime.stopped)
+            self.assertNotIn(user["id"], supervisor.runtimes)
+            for _ in range(8):
+                registry.record_login_attempt("owner", "127.0.0.1", False)
+            self.assertTrue(registry.login_limited("owner", "127.0.0.1"))
+            salt = b"0123456789abcdef"
+            digest = hashlib.scrypt(b"owner-password-1", salt=salt, n=2**14, r=8, p=1, dklen=32)
+            encoded = "scrypt$" + base64.urlsafe_b64encode(salt).decode() + "$" + base64.urlsafe_b64encode(digest).decode()
+            self.assertTrue(verify_password("owner-password-1", encoded))
+            if needs_rehash(encoded):
+                self.assertTrue(hash_password("owner-password-1").startswith("$argon2id$"))
+            registry.db.close()
+
+    def test_station_routing_stays_off_chat_text_and_env_file_is_not_exported(self):
+        from aicenter.auth import hash_password
+        from aicenter.models import SecretStore, migrate_service_model
+        from aicenter.routing import provider_error_can_fallback, tier_for_turn
+        from aicenter.launch_gate import rehearse_rollback
+
+        class Hosts:
+            def automation_access(self, automation_id, user_id):
+                return {"hosts": [{"host_id": "host-1"}]}
+
+            def get_remote_host(self, host_id, user_id):
+                return {"connector_id": "review"}
+
+        self.assertEqual(tier_for_turn(Hosts(), {"automation_id": "auto", "user_id": "user"}, internal=True), ("tier_reviewer", "station"))
+        self.assertEqual(tier_for_turn(Hosts(), {"automation_id": "auto", "user_id": "user", "title": "请用最快的模型写代码"}, internal=False), ("tier_planner", "default"))
+        self.assertTrue(provider_error_can_fallback("upstream 503 unavailable"))
+        self.assertFalse(provider_error_can_fallback("cwd mismatch"))
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            registry = Registry(root / "registry.db")
+            store = SecretStore(root, root / "master.key")
+            registry.create_user("admin", "Admin", "admin", hash_password("admin-password-1"))
+            config = root / "codex" / "default" / "config.toml"
+            config.parent.mkdir(parents=True)
+            config.write_text('model = "deepseek-flash"\nmodel_provider = "deepseek"\n\n[model_providers.deepseek]\nname = "DeepSeek"\nbase_url = "https://api.deepseek.com/v1"\nenv_key = "DEEPSEEK_API_KEY"\nrequires_openai_auth = false\nwire_api = "responses"\n')
+            env_file = root / "deepseek.env"
+            env_file.write_text("DEEPSEEK_API_KEY=service-model-secret\n", encoding="utf-8")
+            os.environ.pop("DEEPSEEK_API_KEY", None)
+            real_resolve = socket.getaddrinfo
+            socket.getaddrinfo = lambda host, *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("1.1.1.1", 443))] if host == "api.deepseek.com" else real_resolve(host, *args, **kwargs)
+            try:
+                self.assertTrue(migrate_service_model(registry, store, root, env_file=env_file))
+            finally:
+                socket.getaddrinfo = real_resolve
+            self.assertNotIn("DEEPSEEK_API_KEY", os.environ)
+            env_file.unlink()
+            self.assertTrue(migrate_service_model(registry, store, root, env_file=env_file))
+            rehearsal = rehearse_rollback(root)
+            self.assertTrue(rehearsal["copy_opened"])
+            self.assertFalse(rehearsal["public_https_opened"])
+            self.assertTrue((root / "registry.db").is_file())
+            self.assertFalse(any(path.name.startswith("registry.rollback-rehearsal-") for path in root.iterdir()))
+            registry.db.close()
+
+    @unittest.skipUnless(__import__("shutil").which("bwrap"), "bwrap is required for the filesystem proof")
+    def test_os_sandbox_hides_other_roots(self):
+        from aicenter.os_sandbox import prove_filesystem
+        result = prove_filesystem()
+        self.assertTrue(result["own_write"])
+        self.assertTrue(result["other_user_hidden"])
+        self.assertTrue(result["secrets_hidden"])
+        self.assertTrue(result["codex_home_hidden"])
+        self.assertTrue(result["symlink_hidden"])
+        self.assertTrue(result["directory_replacement_hidden"])
+        self.assertTrue(result["readonly_held"])
+        self.assertTrue(result["hardlink_same_filesystem_still_readable"])
 
 
 if __name__ == "__main__":
