@@ -7,9 +7,12 @@
   <title>AICenter</title>
   <link rel="stylesheet" href="/static/app.css">
   <link rel="stylesheet" href="/static/vendor/katex/katex.min.css">
+  <link rel="stylesheet" href="/static/vendor/xterm/xterm.css">
   <script defer src="/static/vendor/marked.min.js"></script>
   <script defer src="/static/vendor/purify.min.js"></script>
   <script defer src="/static/vendor/lucide.min.js"></script>
+  <script defer src="/static/vendor/xterm/xterm.js"></script>
+  <script defer src="/static/vendor/xterm/addon-fit.js"></script>
   <script src="/static/vendor/katex/katex.min.js"></script>
   <script src="/static/vendor/katex/auto-render.min.js"></script>
   <script defer src="/static/app.js"></script>
@@ -35,6 +38,11 @@
         <div class="section-heading chats-heading"><span>聊天</span><button id="toggle-archived" class="icon-button" type="button" title="Show archived chats" aria-label="Show archived chats"><i data-lucide="archive"></i></button></div>
         <div id="standalone-list" class="chat-list"></div>
       </div>
+      <div id="sidebar-tree-resizer" class="sidebar-tree-resizer" role="separator" aria-label="调整目录区域高度" aria-orientation="horizontal" aria-controls="sidebar-tree-pane" aria-valuemin="90" aria-valuemax="560" aria-valuenow="220" tabindex="0" title="上下拖动调整聊天与目录显示比例，双击恢复默认" hidden></div>
+      <div id="sidebar-tree-pane" class="sidebar-tree-pane" hidden>
+        <div id="project-tree-heading" class="section-heading project-tree-heading" hidden><span id="project-tree-title">目录</span><button id="project-tree-refresh" class="icon-button" type="button" title="刷新目录" aria-label="刷新目录"><i data-lucide="refresh-cw"></i></button></div>
+        <div id="project-tree" class="project-tree" hidden></div>
+      </div>
       <div id="sidebar-resizer" class="sidebar-resizer" role="separator" aria-label="调整侧栏宽度" aria-orientation="vertical" aria-controls="sidebar" aria-valuemin="220" aria-valuemax="520" aria-valuenow="278" tabindex="0" title="拖动调整侧栏宽度，双击恢复默认"></div>
     </aside>
     <main class="main-panel">
@@ -58,13 +66,19 @@
       </header>
       <div id="search-bar" class="search-bar" hidden><input id="search-input" type="search" placeholder="搜索当前聊天" aria-label="搜索当前聊天"><span id="search-count"></span><button id="close-search" class="icon-button" type="button" aria-label="关闭搜索"><i data-lucide="x"></i></button></div>
       <div id="header-popover" class="header-popover" hidden></div>
-      <div class="conversation-region">
+      <div id="conversation-region" class="conversation-region">
         <div class="conversation-pane">
           <div id="conversation" class="conversation-scroll"><div id="conversation-content" class="conversation-content"><div id="empty-state" class="empty-state">新聊天</div></div></div>
           <button id="scroll-to-bottom" class="scroll-to-bottom" type="button" title="回到最新消息" aria-label="回到最新消息" hidden><i data-lucide="arrow-down"></i></button>
         </div>
+        <div id="panel-resizer" class="panel-resizer" role="separator" aria-label="调整右侧面板宽度" aria-orientation="vertical" aria-controls="terminal-panel file-viewer" aria-valuemin="280" aria-valuemax="640" aria-valuenow="400" tabindex="0" title="拖动调整右侧面板宽度，双击恢复默认"></div>
+        <aside id="terminal-panel" class="file-viewer terminal-panel" hidden>
+          <header><strong id="terminal-title">终端</strong><button id="terminal-end" class="text-button" type="button" title="结束这个终端的 shell" aria-label="结束终端">结束</button><button id="terminal-hide" class="icon-button" type="button" title="隐藏终端（会话保留）" aria-label="隐藏终端"><i data-lucide="x"></i></button></header>
+          <div id="terminal-host" class="terminal-host"></div>
+        </aside>
         <aside id="file-viewer" class="file-viewer" hidden>
           <header><strong id="file-viewer-title">文件</strong><button id="file-viewer-close" class="icon-button" type="button" title="关闭文件" aria-label="关闭文件"><i data-lucide="x"></i></button></header>
+          <div id="file-editor-bar" class="file-editor-bar" hidden><button id="file-mode-toggle" type="button" hidden>编辑</button><button id="file-save" type="button" disabled title="保存（Ctrl/Cmd+S）">保存</button><span id="file-editor-status" class="file-editor-status"></span><button id="file-reload" type="button" hidden>重新载入</button></div>
           <div id="file-viewer-body" class="file-viewer-body"></div>
         </aside>
       </div>
@@ -119,9 +133,8 @@
       <button id="sketch-add" class="sketch-confirm" type="button" title="加入消息" aria-label="加入消息" disabled><svg viewBox="0 0 24 24"><path d="M5 12.5l4.2 4.2L19 7.5"/></svg></button>
     </div>
   </dialog>
-  <dialog id="rename-dialog" class="project-dialog"><form id="rename-form"><h2 id="rename-heading">Rename</h2><label for="rename-input">Name</label><input id="rename-input" required maxlength="200"><div class="dialog-actions"><button id="rename-cancel" type="button">Cancel</button><button type="submit">Save</button></div></form></dialog>
+  <dialog id="rename-dialog" class="project-dialog"><form id="rename-form"><h2 id="rename-heading">Rename</h2><label id="rename-name-label" for="rename-input">Name</label><input id="rename-input" required maxlength="200"><div class="dialog-actions"><button id="rename-cancel" type="button">Cancel</button><button type="submit">Save</button></div></form></dialog>
   <dialog id="project-dialog" class="project-dialog"><form id="project-form"><h2>新建项目</h2><label for="project-name">项目名称</label><input id="project-name" required maxlength="80"><div class="dialog-actions"><button id="cancel-project" type="button">取消</button><button type="submit">创建</button></div></form></dialog>
-  <dialog id="directory-dialog" class="project-dialog"><form id="directory-form"><h2>添加目录</h2><p id="directory-existing"></p><label for="directory-label">名称</label><input id="directory-label" required maxlength="64"><label for="directory-mode">权限</label><select id="directory-mode"><option value="rw">读写</option><option value="ro">只读</option></select><div class="dialog-actions"><button id="directory-cancel" type="button">取消</button><button type="submit">添加</button></div></form></dialog>
   <dialog id="model-dialog" class="settings-dialog">
     <div class="settings-shell">
       <aside class="settings-nav">
@@ -147,11 +160,19 @@
           <div id="model-list" class="model-list"></div>
           <form id="model-form">
             <h3 id="model-form-title">添加模型</h3>
-            <label for="model-id">模型</label><input id="model-id" required maxlength="120" placeholder="deepseek-flash">
-            <label for="model-base">接口地址</label><input id="model-base" required placeholder="https://api.example.com/v1">
-            <label for="model-name">备注</label><input id="model-name" maxlength="80" placeholder="可留空，列表以模型名显示">
-            <label for="model-secret">密钥</label><input id="model-secret" type="password" autocomplete="off" placeholder="添加时必填，编辑时留空则保持原密钥">
-            <div class="dialog-actions"><button type="button" id="model-form-reset">改为添加</button><button type="submit">保存模型</button></div>
+            <p id="model-form-hint" class="settings-hint">先填写 https 接口地址和密钥，获取模型列表后勾选要添加的。密钥至少 8 个字符。如果接口没有名单，也可以直接填写一个模型名。</p>
+            <label for="model-base">接口地址</label><input id="model-base" autocomplete="off" inputmode="url" spellcheck="false">
+            <label for="model-secret">密钥</label><input id="model-secret" type="password" autocomplete="off">
+            <label for="model-name">备注</label><input id="model-name" maxlength="80" autocomplete="off">
+            <div class="dialog-actions" id="model-discover-actions"><button type="button" id="model-discover">获取模型列表</button></div>
+            <div id="model-choices" hidden>
+              <div class="model-choice-head"><span id="model-choice-count"></span><button type="button" id="model-choice-all">全选</button></div>
+              <div id="model-choice-list" class="model-choice-list"></div>
+              <div class="dialog-actions"><button type="button" id="model-choice-add">添加所选</button></div>
+            </div>
+            <label for="model-id" id="model-id-label">或直接填写模型名</label><input id="model-id" maxlength="120" autocomplete="off">
+            <p id="model-form-error" class="model-form-error" hidden></p>
+            <div class="dialog-actions"><button type="button" id="model-form-reset">改为添加</button><button type="submit" id="model-form-submit">添加这个模型</button></div>
           </form>
           <h3>层级</h3>
           <label class="model-route-toggle" for="model-route-enabled"><input id="model-route-enabled" type="checkbox">按层级使用不同模型</label>
@@ -174,6 +195,7 @@
         </section>
         <section id="settings-archived" class="settings-page" hidden>
           <h2>已归档聊天</h2>
+          <p id="settings-archived-note" class="model-form-error" hidden></p>
           <div id="settings-archived-list"></div>
         </section>
       </div>

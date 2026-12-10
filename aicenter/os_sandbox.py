@@ -34,6 +34,38 @@ def run_sandboxed(argv: list[str], workspace: Path, read_only: list[Path] | None
     return subprocess.run(command, capture_output=True, text=True, timeout=timeout, check=False)
 
 
+def interactive_shell_argv(workspace: Path) -> tuple[list[str], dict[str, str]]:
+    """Command and environment for an interactive shell that sees only one project workspace.
+
+    The caller runs this under a pseudo-terminal. The shell starts in /workspace.
+    All capabilities are dropped inside the namespace, so root in the sandbox cannot
+    create device nodes or remount paths.
+    """
+    bwrap = shutil.which("bwrap")
+    if not bwrap:
+        raise OSError("terminal sandbox is unavailable on this host")
+    root = workspace.resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    shell = "/bin/bash" if Path("/bin/bash").exists() else "/bin/sh"
+    argv = [
+        bwrap, "--unshare-pid", "--unshare-ipc", "--die-with-parent", "--cap-drop", "ALL",
+        "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+    ]
+    for path in ("/usr", "/usr/local", "/lib", "/lib64", "/bin", "/etc/ssl", "/etc/ca-certificates", "/etc/alternatives", "/etc/resolv.conf"):
+        if Path(path).exists():
+            argv.extend(["--ro-bind", path, path])
+    argv.extend(["--bind", str(root), "/workspace", "--chdir", "/workspace", "--", shell, "--noprofile", "--norc", "-i"])
+    env = {
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "HOME": "/workspace",
+        "LANG": "C.UTF-8",
+        "TERM": "xterm-256color",
+        "HISTFILE": "/tmp/.aicenter_history",
+        "PS1": "\\w $ ",
+    }
+    return argv, env
+
+
 def prove_filesystem() -> dict[str, bool | str]:
     """Return one boolean per negative case. A true value means the sandbox held."""
     if not bwrap_available():

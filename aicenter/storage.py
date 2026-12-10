@@ -475,18 +475,78 @@ class Registry:
             raise ValueError("directory must be within the user's managed workspace")
         return self._insert_project_dir(user_id, project_id, label, target, mode)
 
+    def list_attachable_dirs(self, user_id: str, project_id: str) -> list[dict[str, Any]]:
+        """Directories already inside this account's workspace that this project can register."""
+        project = self.get_project(project_id, user_id)
+        if not project:
+            return []
+        owner_root = (Path(self.path).resolve().parent / "users" / user_id / "workspaces").resolve()
+        with self._lock:
+            registered = self.db.execute("SELECT canonical_path FROM project_dirs WHERE user_id=?", (user_id,)).fetchall()
+        claimed = {Path(row["canonical_path"]).resolve() for row in registered}
+        for other in self.list_projects(user_id):
+            if other.get("workspace"):
+                claimed.add(Path(other["workspace"]).resolve())
+        found: dict[Path, dict[str, str]] = {}
+        for thread in self.list_threads(include_archived=True, user_id=user_id)["data"]:
+            if thread.get("project_id") or not thread.get("workspace"):
+                continue
+            self._consider_attachable(found, owner_root, claimed, Path(thread["workspace"]), f"独立聊天 · {thread.get('title') or '未命名聊天'}", "chat")
+        dirs_root = owner_root / "dirs"
+        if dirs_root.is_dir():
+            known = {}
+            with self._lock:
+                rows = self.db.execute("SELECT label, canonical_path FROM project_dirs WHERE user_id=?", (user_id,)).fetchall()
+            for row in rows:
+                known[Path(row["canonical_path"]).resolve()] = row["label"]
+            for child in dirs_root.iterdir():
+                label = known.get(child.resolve(), child.name) if not child.is_symlink() else child.name
+                self._consider_attachable(found, owner_root, claimed, child, f"目录 · {label}", "directory")
+        return [found[path] for path in sorted(found, key=lambda item: found[item]["label"])]
+
+    def _consider_attachable(self, found: dict[Path, dict[str, str]], owner_root: Path, claimed: set[Path], path: Path, label: str, kind: str) -> None:
+        try:
+            target = path.resolve(strict=True)
+        except FileNotFoundError:
+            return
+        if path.is_symlink() or not target.is_dir() or target in claimed or not target.is_relative_to(owner_root):
+            return
+        if target == owner_root or target.is_relative_to(owner_root / "automation") or target.is_relative_to(owner_root / "projects"):
+            return
+        found[target] = {"path": str(target), "label": label, "kind": kind}
+
+    def register_existing_directory(self, user_id: str, project_id: str, label: str, path: str, mode: str) -> dict[str, Any]:
+        allowed = {item["path"] for item in self.list_attachable_dirs(user_id, project_id)}
+        try:
+            target = str(Path(path).resolve(strict=True))
+        except FileNotFoundError as exc:
+            raise ValueError("directory is not available to register") from exc
+        if target not in allowed:
+            raise ValueError("directory is not available to register")
+        return self.add_project_dir(user_id, project_id, label, target, mode)
+
     def create_project_dir(self, user_id: str, project_id: str, label: str, mode: str = "rw") -> dict[str, Any]:
-        """Create one extra directory inside the user's workspace. The client does not choose the path."""
-        if not self.get_project(project_id, user_id):
+        """Create one extra directory inside the project's default workspace.
+
+        Placing it there makes it visible to both the terminal (/workspace/<label>)
+        and chat sessions, which already run in that workspace. The client does not
+        choose the path. New directories are always read-write because a read-only
+        subdirectory of a writable workspace could not be enforced.
+        """
+        project = self.get_project(project_id, user_id)
+        if not project:
             raise ValueError("project not found")
+        if mode != "rw":
+            raise ValueError("directories added to a project are read-write")
         label = self._directory_label(label)
-        if mode not in {"ro", "rw"}:
-            raise ValueError("directory mode must be ro or rw")
+        if label.startswith("."):
+            raise ValueError("directory label must not start with a dot")
         self._require_unique_dir_label(user_id, project_id, label)
-        dir_id = str(uuid.uuid4())
-        target = Path(self.path).resolve().parent / "users" / user_id / "workspaces" / "dirs" / dir_id
-        target.mkdir(parents=True, exist_ok=False)
-        return self._insert_project_dir(user_id, project_id, label, target, mode, dir_id)
+        target = Path(project["workspace"]).resolve() / label
+        if target.exists() or target.is_symlink():
+            raise ValueError("a file or directory with this name already exists in the project workspace")
+        target.mkdir(exist_ok=False)
+        return self._insert_project_dir(user_id, project_id, label, target, "rw", str(uuid.uuid4()))
 
     @staticmethod
     def _directory_label(label: str) -> str:

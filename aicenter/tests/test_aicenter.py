@@ -971,13 +971,37 @@ class UserBoundaryTests(unittest.TestCase):
                 manager.run_now(automation["id"], user_id=alice["id"])
             registry._execute("UPDATE users SET status='active' WHERE id=?", (alice["id"],))
 
-            created_dir = registry.create_project_dir(alice["id"], project["id"], "资料", "ro")
+            with self.assertRaisesRegex(ValueError, "read-write"):
+                registry.create_project_dir(alice["id"], project["id"], "资料", "ro")
+            with self.assertRaisesRegex(ValueError, "must not start with a dot"):
+                registry.create_project_dir(alice["id"], project["id"], ".hidden", "rw")
+            created_dir = registry.create_project_dir(alice["id"], project["id"], "资料", "rw")
             self.assertTrue(Path(created_dir["path"]).is_dir())
-            self.assertTrue(created_dir["path"].endswith(f"users/{alice['id']}/workspaces/dirs/{created_dir['id']}"))
+            self.assertEqual(Path(created_dir["path"]).resolve(), (Path(project["workspace"]).resolve() / "资料"))
+            self.assertEqual(created_dir["mode"], "rw")
             with self.assertRaisesRegex(ValueError, "already exists"):
                 registry.create_project_dir(alice["id"], project["id"], "资料", "rw")
             with self.assertRaisesRegex(ValueError, "path separators"):
                 registry.create_project_dir(alice["id"], project["id"], "../secrets", "rw")
+            loose = root / "users" / alice["id"] / "workspaces" / "dirs" / "loose"
+            loose.mkdir()
+            (root / "users" / alice["id"] / "workspaces" / "chats" / "chat-a").mkdir(parents=True, exist_ok=True)
+            bob_notes = root / "users" / bob["id"] / "workspaces" / "dirs" / "bob-notes"
+            bob_notes.mkdir(parents=True)
+            listed = {item["path"]: item["label"] for item in registry.list_attachable_dirs(alice["id"], project["id"])}
+            self.assertIn(str(loose.resolve()), listed)
+            self.assertNotIn(str(notes.resolve()), listed)
+            self.assertNotIn(str(Path(project["workspace"]).resolve()), listed)
+            self.assertNotIn(str(bob_notes.resolve()), listed)
+            self.assertIn(str((root / "users" / alice["id"] / "workspaces" / "chats" / "chat-a").resolve()), listed)
+            registered = registry.register_existing_directory(alice["id"], project["id"], "loose", str(loose), "rw")
+            self.assertEqual(registered["path"], str(loose.resolve()))
+            with self.assertRaisesRegex(ValueError, "not available"):
+                registry.register_existing_directory(alice["id"], project["id"], "again", str(loose), "rw")
+            with self.assertRaisesRegex(ValueError, "not available"):
+                registry.register_existing_directory(alice["id"], project["id"], "stolen", str(bob_notes), "rw")
+            with self.assertRaisesRegex(ValueError, "not available"):
+                registry.register_existing_directory(alice["id"], project["id"], "project-files", project["workspace"], "rw")
             skill = registry.create_user_skill(alice["id"], "ship-notes", "Ship notes", "Check the release notes.", root)
             self.assertTrue((root / "users" / alice["id"] / "codex-home" / "skills" / "ship-notes" / "SKILL.md").is_file())
             self.assertEqual(skill["path"], "ship-notes/SKILL.md")
@@ -1143,6 +1167,57 @@ class UserBoundaryTests(unittest.TestCase):
                 self.assertEqual(blocked[0], 409)
                 self.assertEqual(call("DELETE", f"/api/v1/model-providers/{created['id']}", bob_token)[0], 404)
                 self.assertEqual(registry.get_model_provider(alice["id"], created["id"])["model"], "deepseek-pro")
+                import aicenter.models as model_module
+                fetched = {}
+
+                def fetch(url, secret, addresses):
+                    fetched["url"] = url
+                    fetched["secret"] = secret
+                    self.assertTrue(addresses)
+                    return 200, json.dumps({"data": [{"id": "zeta"}, {"id": "alpha"}, {"id": "alpha"}, {"id": "bad\nname"}]}).encode()
+
+                real_fetch = model_module._fetch_model_list
+                real_checked = model_module._checked_base_url
+
+                def checked(url, resolve=None):
+                    if "://api.deepseek.com" in url:
+                        return real_checked(url, lambda _host: ["1.1.1.1"])
+                    return real_checked(url, resolve)
+
+                model_module._fetch_model_list = fetch
+                model_module._checked_base_url = checked
+                try:
+                    status, listed, raw = call("POST", "/api/v1/model-providers/discover", alice_token, {
+                        "base_url": "https://api.deepseek.com/v1", "secret": secret,
+                    })
+                    self.assertEqual(status, 200, raw)
+                    self.assertEqual(listed["models"], ["alpha", "zeta"])
+                    self.assertNotIn(secret, raw)
+                    self.assertEqual(fetched["url"], "https://api.deepseek.com/v1/models")
+                    self.assertFalse(any(row["model"] == "alpha" for row in registry.list_model_providers(alice["id"])))
+                    self.assertEqual(call("POST", "/api/v1/model-providers/discover", alice_token, {
+                        "base_url": "https://127.0.0.1/v1", "secret": secret,
+                    })[0], 400)
+                    model_module._fetch_model_list = lambda url, secret, addresses: (401, b"{}")
+                    self.assertEqual(call("POST", "/api/v1/model-providers/discover", alice_token, {
+                        "base_url": "https://api.deepseek.com/v1", "secret": secret,
+                    })[0], 400)
+                    batch_status, batch, batch_raw = call("POST", "/api/v1/model-providers/batch", alice_token, {
+                        "base_url": "https://api.deepseek.com/v1", "secret": secret, "display_name": "名单",
+                        "models": ["alpha", "alpha", "zeta"],
+                    })
+                    self.assertEqual(batch_status, 201, batch_raw)
+                    self.assertEqual({item["model"] for item in batch["added"]}, {"alpha", "zeta"})
+                    self.assertNotIn(secret, batch_raw)
+                    again = call("POST", "/api/v1/model-providers/batch", alice_token, {
+                        "base_url": "https://api.deepseek.com/v1", "secret": secret, "models": ["alpha"],
+                    })
+                    self.assertEqual(again[0], 201)
+                    self.assertEqual(again[1]["skipped"], ["alpha"])
+                    self.assertEqual(again[1]["added"], [])
+                finally:
+                    model_module._fetch_model_list = real_fetch
+                    model_module._checked_base_url = real_checked
             finally:
                 os.environ.pop("DEEPSEEK_API_KEY", None)
                 server.shutdown()

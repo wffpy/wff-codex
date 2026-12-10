@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import json
 import os
 import re
 import secrets
 import socket
+import ssl
 import uuid
 from pathlib import Path
 from typing import Any, Callable
@@ -43,7 +45,7 @@ def runtime_environment(model_env: dict[str, str] | None) -> dict[str, str]:
     return env
 
 
-def validate_model_base_url(url: str, resolve: Callable[[str], list[str]] | None = None) -> str:
+def _checked_base_url(url: str, resolve: Callable[[str], list[str]] | None = None) -> tuple[str, list[ipaddress.IPv4Address | ipaddress.IPv6Address]]:
     parsed = urlsplit(url.strip())
     host = parsed.hostname or ""
     if parsed.scheme != "https" or not host or parsed.username or parsed.password or parsed.fragment:
@@ -64,7 +66,101 @@ def validate_model_base_url(url: str, resolve: Callable[[str], list[str]] | None
             addresses = [ipaddress.ip_address(item) for item in resolve(host)]
     if not addresses or any(not ip.is_global for ip in addresses):
         raise ValueError("model base_url must not target a private or local address")
-    return url.strip()
+    return url.strip(), addresses
+
+
+def validate_model_base_url(url: str, resolve: Callable[[str], list[str]] | None = None) -> str:
+    checked, _addresses = _checked_base_url(url, resolve)
+    return checked
+
+
+def models_endpoint(base_url: str) -> str:
+    base = base_url.strip().rstrip("/")
+    if urlsplit(base).path.rstrip("/").endswith("/models"):
+        return base
+    return base + "/models"
+
+
+def parse_model_list(payload: Any, limit: int = 500) -> tuple[list[str], bool]:
+    if isinstance(payload, dict):
+        data = payload.get("data", payload.get("models"))
+    elif isinstance(payload, list):
+        data = payload
+    else:
+        raise ValueError("model list response was not understood")
+    if not isinstance(data, list):
+        raise ValueError("model list response was not understood")
+    names: list[str] = []
+    seen: set[str] = set()
+    truncated = False
+    for item in data:
+        if len(names) >= limit:
+            truncated = True
+            break
+        if isinstance(item, str):
+            model = item.strip()
+        elif isinstance(item, dict):
+            model = str(item.get("id") or item.get("name") or "").strip()
+        else:
+            continue
+        if not model or model in seen or len(model) > 120 or any(char in model for char in "\r\n"):
+            continue
+        seen.add(model)
+        names.append(model)
+    names.sort()
+    return names, truncated
+
+
+def _fetch_model_list(url: str, secret: str, addresses: list[ipaddress.IPv4Address | ipaddress.IPv6Address]) -> tuple[int, bytes]:
+    """GET the model list from an address already accepted by the base URL check. Do not follow redirects."""
+    parsed = urlsplit(url)
+    host = parsed.hostname or ""
+    port = parsed.port or 443
+    path = parsed.path or "/"
+    if parsed.query:
+        path += "?" + parsed.query
+    context = ssl.create_default_context()
+    sock = socket.create_connection((str(addresses[0]), port), timeout=12)
+    try:
+        secure = context.wrap_socket(sock, server_hostname=host)
+    except Exception:
+        sock.close()
+        raise
+    connection = http.client.HTTPSConnection(host, port, timeout=12, context=context)
+    connection.sock = secure
+    try:
+        connection.request("GET", path, headers={"Authorization": f"Bearer {secret}", "Accept": "application/json"})
+        response = connection.getresponse()
+        return response.status, response.read(1_000_001)
+    finally:
+        connection.close()
+
+
+def list_remote_models(base_url: str, secret: Any, resolve: Callable[[str], list[str]] | None = None, fetch: Callable[[str, str, list[Any]], tuple[int, bytes]] | None = None) -> dict[str, Any]:
+    """Ask one endpoint which model names it advertises. This does not store the secret."""
+    checked, addresses = _checked_base_url(str(base_url), resolve)
+    _check_secret(secret)
+    url = models_endpoint(checked)
+    try:
+        status, body = (fetch or _fetch_model_list)(url, secret, addresses)
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError("model list could not be reached") from exc
+    if len(body) > 1_000_000:
+        raise ValueError("model list response is too large")
+    if status in {301, 302, 303, 307, 308}:
+        raise ValueError("model list must not redirect")
+    if status in {401, 403}:
+        raise ValueError("model list was rejected")
+    if status != 200:
+        raise ValueError(f"model list request failed with status {status}")
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("model list response was not understood") from exc
+    names, truncated = parse_model_list(payload)
+    return {"models": names, "truncated": truncated}
 
 
 def _simple_toml(text: str) -> dict[str, Any]:
@@ -206,6 +302,47 @@ def save_user_provider(registry: Registry, store: "SecretStore", user_id: str, b
     saved = registry.save_model_provider(user_id, provider_id, display_name, base_url, model, config_key, env_key, secret_ref)
     sync_provider_config(store.root / "users" / user_id / "codex-home", saved)
     return public_provider(saved)
+
+
+def save_selected_models(registry: Registry, store: "SecretStore", user_id: str, body: dict[str, Any], resolve: Callable[[str], list[str]] | None = None) -> dict[str, Any]:
+    """Store the models the user checked. The same address and secret are copied onto each new row."""
+    base_url = validate_model_base_url(str(body.get("base_url", "")), resolve)
+    _check_secret(body.get("secret"))
+    selected = body.get("models")
+    if not isinstance(selected, list) or not selected:
+        raise ValueError("select at least one model")
+    if len(selected) > 100:
+        raise ValueError("select at most 100 models at a time")
+    remark = str(body.get("display_name", "")).strip()
+    if len(remark) > 80:
+        raise ValueError("display_name must contain 1 to 80 characters")
+    chosen: list[str] = []
+    for item in selected:
+        model = str(item).strip()
+        if not model or model in chosen:
+            continue
+        if len(model) > 120 or any(char in model for char in "\r\n"):
+            raise ValueError("model name must contain 1 to 120 characters")
+        chosen.append(model)
+    if not chosen:
+        raise ValueError("select at least one model")
+    existing = {(row["base_url"], row["model"]) for row in registry.list_model_providers(user_id)}
+    added: list[dict[str, Any]] = []
+    skipped: list[str] = []
+    for model in chosen:
+        if (base_url, model) in existing:
+            skipped.append(model)
+            continue
+        added.append(save_user_provider(registry, store, user_id, {
+            "display_name": remark or model,
+            "base_url": base_url,
+            "model": model,
+            "secret": body.get("secret"),
+        }, resolve=resolve))
+        existing.add((base_url, model))
+    if not added and not skipped:
+        raise ValueError("select at least one model")
+    return {"added": added, "skipped": skipped}
 
 
 def delete_user_provider(registry: Registry, store: "SecretStore", user_id: str, provider_id: str) -> dict[str, Any]:

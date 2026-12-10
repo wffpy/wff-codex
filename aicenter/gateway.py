@@ -33,10 +33,14 @@ from .supervisor import ConflictError, Supervisor
 from .webhooks import MAX_BODY, WebhookVerifier
 from .auth import IDLE_SECONDS, LOGIN_LIMIT, LOGIN_WINDOW_SECONDS, hash_password, needs_rehash, new_token, public_user, session_expiry, token_hash, verify_password
 from .automation import validate_remote_host
-from .models import delete_user_provider, public_provider, save_user_provider, save_user_tiers
+from .models import delete_user_provider, list_remote_models, public_provider, save_selected_models, save_user_provider, save_user_tiers
+from .os_sandbox import interactive_shell_argv
+from .terminal import TerminalManager
+from .workspace_files import FileChanged, save_text
 
 MAX_JSON_BODY = 2 * 1024 * 1024
 MAX_COMMAND_BODY = 48 * 1024 * 1024
+MAX_ASSET_SAVE_BODY = 6 * 1024 * 1024
 
 
 class RequestBodyTooLarge(Exception):
@@ -173,6 +177,7 @@ class Gateway:
         self.automations = automations
         self.webhooks = WebhookVerifier(root / "automation-webhooks.json")
         self.events = EventHub(registry)
+        self.terminals = TerminalManager(interactive_shell_argv)
         self.secrets = None
         self.supervisor.broadcast = self.events.broadcast
 
@@ -314,12 +319,127 @@ class Gateway:
                     except ValueError:
                         self._json(404, {"error": "project not found"})
                     return
+                if path.startswith("/api/v1/projects/") and path.endswith("/dir-candidates"):
+                    project_id = path.split("/")[4]
+                    if not user.get("id") or not gateway.registry.get_project(project_id, user["id"]):
+                        self._json(404, {"error": "project not found"})
+                        return
+                    self._json(200, {"data": gateway.registry.list_attachable_dirs(user["id"], project_id)})
+                    return
                 if path.startswith("/api/v1/projects/") and path.endswith("/dirs"):
                     project_id = path.split("/")[4]
                     if not user.get("id") or not gateway.registry.get_project(project_id, user["id"]):
                         self._json(404, {"error": "project not found"})
                         return
                     self._json(200, {"data": gateway.registry.list_project_dirs(user["id"], project_id)})
+                    return
+                if path.startswith("/api/v1/projects/") and path.endswith("/tree"):
+                    project_id = path.split("/")[4]
+                    project = gateway.registry.get_project(project_id, user["id"]) if user.get("id") else None
+                    if not project or not project.get("workspace"):
+                        self._json(404, {"error": "project not found"})
+                        return
+                    root = Path(project["workspace"]).resolve()
+                    rel = query.get("path", [""])[0].replace("\\", "/").strip("/")
+                    try:
+                        target = (root / rel).resolve() if rel else root
+                    except OSError:
+                        self._json(400, {"error": "invalid path"})
+                        return
+                    if not target.is_relative_to(root):
+                        self._json(403, {"error": "path outside project workspace"})
+                        return
+                    if not target.is_dir():
+                        self._json(404, {"error": "directory not found"})
+                        return
+                    entries = []
+                    truncated = False
+                    try:
+                        children = sorted(
+                            target.iterdir(),
+                            key=lambda item: (not item.is_dir(), item.name.lower()),
+                        )
+                    except OSError:
+                        self._json(500, {"error": "failed to list directory"})
+                        return
+                    for child in children:
+                        if child.name == ".aicenter-tmp":
+                            continue
+                        try:
+                            resolved = child.resolve()
+                        except OSError:
+                            continue
+                        if not resolved.is_relative_to(root):
+                            continue
+                        if len(entries) >= 500:
+                            truncated = True
+                            break
+                        entry_rel = resolved.relative_to(root).as_posix()
+                        entries.append({
+                            "name": child.name,
+                            "path": entry_rel,
+                            "type": "dir" if resolved.is_dir() else "file",
+                        })
+                    self._json(200, {"path": rel, "entries": entries, "truncated": truncated})
+                    return
+                if path.startswith("/api/v1/projects/") and "/assets/" in path:
+                    parts = path.split("/")
+                    if len(parts) >= 7 and parts[5] == "assets":
+                        project_id = parts[4]
+                        project = gateway.registry.get_project(project_id, user["id"]) if user.get("id") else None
+                        if not project or not project.get("workspace"):
+                            self._json(404, {"error": "project not found"})
+                            return
+                        workspace = Path(project["workspace"]).resolve()
+                        relative = unquote("/".join(parts[6:]))
+                        target = (workspace / relative).resolve()
+                        if not target.is_relative_to(workspace) or not target.is_file():
+                            self._json(404, {"error": "asset unavailable"})
+                            return
+                        if target.stat().st_size > 25 * 1024 * 1024:
+                            self._json(413, {"error": "asset is too large"})
+                            return
+                        if query.get("view", [""])[0] == "page" and target.suffix.lower() in {".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx"}:
+                            page = render_office_html(target)
+                            if page is None:
+                                self._json(415, {"error": "preview unavailable"})
+                                return
+                            content = f"<!doctype html><meta charset=\"utf-8\"><body>{page}</body>".encode()
+                            media_type = "text/html; charset=utf-8"
+                        else:
+                            content = target.read_bytes()
+                            media_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+                        self.send_response(200)
+                        self.send_header("Content-Type", media_type)
+                        self.send_header("Content-Security-Policy", self._workspace_preview_csp())
+                        self.send_header("X-Content-Type-Options", "nosniff")
+                        self.send_header("X-Asset-Mtime-Ns", str(target.stat().st_mtime_ns))
+                        self.send_header("Content-Disposition", "inline")
+                        self.send_header("Content-Length", str(len(content)))
+                        self.end_headers()
+                        self.wfile.write(content)
+                        return
+                if path.startswith("/api/v1/terminal/") and path.endswith("/output"):
+                    session = gateway.terminals.get(user["id"], path.split("/")[4]) if user.get("id") else None
+                    if session is None:
+                        self._json(404, {"error": "terminal not found"})
+                        return
+                    try:
+                        after = max(0, int(query.get("after", ["0"])[0]))
+                    except ValueError:
+                        after = 0
+                    try:
+                        wait = min(20.0, max(0.0, float(query.get("wait", ["0"])[0])))
+                    except ValueError:
+                        wait = 0.0
+                    result = session.read_since(after, wait)
+                    self._json(200, {
+                        "data": base64.b64encode(result["data"]).decode("ascii"),
+                        "offset": result["offset"],
+                        "closed": result["closed"],
+                        "exitCode": result["exitCode"],
+                        "dropped": result["dropped"],
+                    })
                     return
                 if path == "/api/v1/automations":
                     self._json(200, {"data": gateway.registry.list_automations(user["id"])})
@@ -400,6 +520,7 @@ class Gateway:
                         self.send_header("Content-Type", media_type)
                         self.send_header("Content-Security-Policy", self._workspace_preview_csp())
                         self.send_header("X-Content-Type-Options", "nosniff")
+                        self.send_header("X-Asset-Mtime-Ns", str(target.stat().st_mtime_ns))
                         self.send_header("Content-Disposition", "inline")
                         self.send_header("Content-Length", str(len(content)))
                         self.end_headers()
@@ -515,7 +636,8 @@ class Gateway:
                 if path.startswith("/static/"):
                     asset = path[len("/static/"):]
                     allowed = {"app.css", "app.js", "vendor/marked.min.js", "vendor/purify.min.js", "vendor/lucide.min.js",
-                               "vendor/katex/katex.min.css", "vendor/katex/katex.min.js", "vendor/katex/auto-render.min.js"}
+                               "vendor/katex/katex.min.css", "vendor/katex/katex.min.js", "vendor/katex/auto-render.min.js",
+                               "vendor/xterm/xterm.js", "vendor/xterm/xterm.css", "vendor/xterm/addon-fit.js"}
                     font_asset = asset.startswith("vendor/katex/fonts/") and Path(asset).suffix.lower() in {".woff", ".woff2", ".ttf"}
                     target = (gateway.static_dir / asset).resolve()
                     if (asset not in allowed and not font_asset) or not target.is_relative_to(gateway.static_dir.resolve()) or not target.is_file():
@@ -598,7 +720,7 @@ class Gateway:
                     if user is None:
                         return
                     path = urlsplit(self.path).path
-                    body = self._body(MAX_COMMAND_BODY if path in {"/api/v1/commands", "/commands"} else MAX_JSON_BODY)
+                    body = self._body(MAX_COMMAND_BODY if path in {"/api/v1/commands", "/commands"} else MAX_ASSET_SAVE_BODY if path.endswith("/asset-save") else MAX_JSON_BODY)
                     if path in ("/api/v1/commands", "/commands"):
                         body.pop("user_id", None)
                         result = gateway.supervisor.submit({**body, "user_id": user["id"]})
@@ -627,6 +749,38 @@ class Gateway:
                             str(body.get("instructions", "")),
                         )
                         self._json(201, result)
+                        return
+                    if len(parts) == 6 and parts[:4] == ["", "api", "v1", "threads"] and parts[5] == "asset-save":
+                        thread = gateway.registry.get_thread(parts[4])
+                        if not thread or thread.get("user_id") != user["id"]: self._json(404, {"error": "thread not found"}); return
+                        try:
+                            result = save_text(Path(thread["workspace"]), str(body.get("path", "")), body.get("content"), body.get("baseMtimeNs"))
+                        except FileNotFoundError:
+                            self._json(404, {"error": "file not found"})
+                            return
+                        except FileChanged as exc:
+                            self._json(409, {"error": "file changed on disk", "mtimeNs": exc.current_mtime_ns})
+                            return
+                        except ValueError as exc:
+                            self._json(400, {"error": str(exc)})
+                            return
+                        self._json(200, result)
+                        return
+                    if len(parts) == 6 and parts[:4] == ["", "api", "v1", "projects"] and parts[5] == "asset-save":
+                        project = gateway.registry.get_project(parts[4], user["id"]) if user.get("id") else None
+                        if not project or not project.get("workspace"): self._json(404, {"error": "project not found"}); return
+                        try:
+                            result = save_text(Path(project["workspace"]), str(body.get("path", "")), body.get("content"), body.get("baseMtimeNs"))
+                        except FileNotFoundError:
+                            self._json(404, {"error": "file not found"})
+                            return
+                        except FileChanged as exc:
+                            self._json(409, {"error": "file changed on disk", "mtimeNs": exc.current_mtime_ns})
+                            return
+                        except ValueError as exc:
+                            self._json(400, {"error": str(exc)})
+                            return
+                        self._json(200, result)
                         return
                     if self.path.startswith("/api/v1/threads/") and self.path.endswith("/approval-mode"):
                         thread_id = self.path.split("/")[4]
@@ -662,10 +816,33 @@ class Gateway:
                             self._json(404, {"error": "project not found"})
                             return
                         if str(body.get("path", "")).strip():
-                            created = gateway.registry.add_project_dir(user["id"], parts[4], str(body.get("label", "")), str(body.get("path", "")), str(body.get("mode", "rw")))
+                            created = gateway.registry.register_existing_directory(user["id"], parts[4], str(body.get("label", "")), str(body.get("path", "")), str(body.get("mode", "rw")))
                         else:
                             created = gateway.registry.create_project_dir(user["id"], parts[4], str(body.get("label", "")), str(body.get("mode", "rw")))
                         self._json(201, created)
+                        return
+                    if len(parts) == 6 and parts[:4] == ["", "api", "v1", "projects"] and parts[5] == "terminal":
+                        project = gateway.registry.get_project(parts[4], user["id"]) if user.get("id") else None
+                        if not project or not project.get("workspace"):
+                            self._json(404, {"error": "project not found"})
+                            return
+                        session = gateway.terminals.open(user["id"], project["id"], Path(project["workspace"]), body.get("cols"), body.get("rows"))
+                        self._json(201, {"id": session.id, "projectId": project["id"], "cwd": "/workspace"})
+                        return
+                    if len(parts) == 6 and parts[:4] == ["", "api", "v1", "terminal"] and parts[5] in {"input", "resize", "close"}:
+                        session = gateway.terminals.get(user["id"], parts[4]) if user.get("id") else None
+                        if session is None:
+                            self._json(404, {"error": "terminal not found"})
+                            return
+                        if parts[5] == "input":
+                            session.write(str(body.get("data", "")).encode("utf-8"))
+                            self._json(200, {"ok": True})
+                        elif parts[5] == "resize":
+                            session.resize(body.get("cols"), body.get("rows"))
+                            self._json(200, {"ok": True})
+                        else:
+                            gateway.terminals.end(user["id"], parts[4])
+                            self._json(200, {"closed": True})
                         return
                     if len(parts) == 6 and parts[:4] == ["", "api", "v1", "threads"] and parts[5] in {"archive", "unarchive"}:
                         thread = gateway.registry.get_thread(parts[4], user.get("id")) if user.get("id") else gateway.registry.get_thread(parts[4])
@@ -680,10 +857,20 @@ class Gateway:
                             raise ValueError("user skills require an account")
                         self._json(201, gateway.registry.create_user_skill(user["id"], str(body.get("name", "")), str(body.get("description", "")), str(body.get("instructions", "")), gateway.root))
                         return
+                    if path == "/api/v1/model-providers/discover":
+                        if not user.get("id") or gateway.secrets is None:
+                            raise ValueError("model configuration is unavailable")
+                        self._json(200, list_remote_models(str(body.get("base_url", "")), body.get("secret")))
+                        return
                     if path == "/api/v1/model-providers":
                         if not user.get("id") or gateway.secrets is None:
                             raise ValueError("model configuration is unavailable")
                         self._json(201, save_user_provider(gateway.registry, gateway.secrets, user["id"], body))
+                        return
+                    if path == "/api/v1/model-providers/batch":
+                        if not user.get("id") or gateway.secrets is None:
+                            raise ValueError("model configuration is unavailable")
+                        self._json(201, save_selected_models(gateway.registry, gateway.secrets, user["id"], body))
                         return
                     if len(parts) == 5 and parts[:4] == ["", "api", "v1", "model-providers"]:
                         if not user.get("id") or gateway.secrets is None:

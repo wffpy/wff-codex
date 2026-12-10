@@ -334,6 +334,164 @@ function bindSidebarResize() {
   });
 }
 
+const SIDE_PANEL_WIDTH_KEY = 'aicenter.sidePanelWidth';
+const SIDE_PANEL_MIN_WIDTH = 280;
+const CONVERSATION_MIN_WIDTH = 320;
+
+function visibleSidePanel() {
+  return !$('terminal-panel').hidden ? $('terminal-panel') : $('file-viewer');
+}
+
+function applySidePanelWidth(value) {
+  const region = $('conversation-region');
+  const resizer = $('panel-resizer');
+  const separator = resizer.getBoundingClientRect().width;
+  const maximum = Math.max(SIDE_PANEL_MIN_WIDTH, Math.floor(region.getBoundingClientRect().width - CONVERSATION_MIN_WIDTH - separator));
+  const width = Math.max(SIDE_PANEL_MIN_WIDTH, Math.min(maximum, Math.round(value)));
+  region.style.setProperty('--side-panel-width', `${width}px`);
+  resizer.setAttribute('aria-valuemax', String(maximum));
+  resizer.setAttribute('aria-valuenow', String(width));
+  return width;
+}
+
+const SIDEBAR_TREE_HEIGHT_KEY = 'aicenter.sidebarTreeHeight';
+const SIDEBAR_TREE_MIN_HEIGHT = 90;
+const SIDEBAR_TREE_DEFAULT_HEIGHT = 220;
+
+function bindSidebarTreeResize() {
+  const resizer = $('sidebar-tree-resizer');
+  const pane = $('sidebar-tree-pane');
+  const sidebar = $('sidebar');
+  if (!resizer || !pane || !sidebar) return;
+
+  function maxTreeHeight() {
+    const sidebarHeight = sidebar.getBoundingClientRect().height || window.innerHeight;
+    return Math.max(SIDEBAR_TREE_MIN_HEIGHT + 40, Math.floor(sidebarHeight - 230));
+  }
+  function applyTreeHeight(value) {
+    const clamped = Math.max(SIDEBAR_TREE_MIN_HEIGHT, Math.min(maxTreeHeight(), Math.round(value)));
+    sidebar.style.setProperty('--sidebar-tree-height', `${clamped}px`);
+    resizer.setAttribute('aria-valuemax', String(maxTreeHeight()));
+    resizer.setAttribute('aria-valuenow', String(clamped));
+    return clamped;
+  }
+
+  const stored = Number(localStorage.getItem(SIDEBAR_TREE_HEIGHT_KEY));
+  let preferredHeight = Number.isFinite(stored) && stored >= SIDEBAR_TREE_MIN_HEIGHT ? stored : null;
+  if (preferredHeight !== null) applyTreeHeight(preferredHeight);
+
+  let pointerId = null;
+  let startY = 0;
+  let startHeight = 0;
+
+  function saveHeight(value) {
+    preferredHeight = applyTreeHeight(value);
+    localStorage.setItem(SIDEBAR_TREE_HEIGHT_KEY, String(preferredHeight));
+  }
+
+  resizer.addEventListener('pointerdown', event => {
+    if (event.button !== 0) return;
+    pointerId = event.pointerId;
+    startY = event.clientY;
+    startHeight = pane.getBoundingClientRect().height;
+    resizer.setPointerCapture(pointerId);
+    document.body.classList.add('resizing-sidebar-tree');
+    event.preventDefault();
+  });
+  resizer.addEventListener('pointermove', event => {
+    // Dragging up increases the bottom tree pane height (and shows fewer chats above).
+    if (event.pointerId === pointerId) applyTreeHeight(startHeight - (event.clientY - startY));
+  });
+  function finishResize(event) {
+    if (event.pointerId !== pointerId) return;
+    pointerId = null;
+    document.body.classList.remove('resizing-sidebar-tree');
+    if (event.type === 'pointercancel') {
+      if (preferredHeight !== null) applyTreeHeight(preferredHeight);
+      else sidebar.style.removeProperty('--sidebar-tree-height');
+    } else {
+      saveHeight(pane.getBoundingClientRect().height);
+    }
+  }
+  resizer.addEventListener('pointerup', finishResize);
+  resizer.addEventListener('pointercancel', finishResize);
+  resizer.addEventListener('dblclick', () => {
+    preferredHeight = null;
+    localStorage.removeItem(SIDEBAR_TREE_HEIGHT_KEY);
+    applyTreeHeight(SIDEBAR_TREE_DEFAULT_HEIGHT);
+  });
+  resizer.addEventListener('keydown', event => {
+    if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+    event.preventDefault();
+    const delta = event.key === 'ArrowUp' ? 24 : -24;
+    saveHeight(pane.getBoundingClientRect().height + delta);
+  });
+  window.addEventListener('resize', () => {
+    if (preferredHeight !== null) applyTreeHeight(preferredHeight);
+  });
+}
+
+function bindSidePanelResize() {
+  const resizer = $('panel-resizer');
+  const region = $('conversation-region');
+  const stored = Number(localStorage.getItem(SIDE_PANEL_WIDTH_KEY));
+  let preferredWidth = Number.isFinite(stored) && stored >= SIDE_PANEL_MIN_WIDTH ? stored : null;
+  let pointerId = null;
+  let startX = 0;
+  let startWidth = 0;
+  if (preferredWidth !== null) applySidePanelWidth(preferredWidth);
+
+  function saveWidth(value) {
+    preferredWidth = applySidePanelWidth(value);
+    localStorage.setItem(SIDE_PANEL_WIDTH_KEY, String(preferredWidth));
+  }
+
+  resizer.addEventListener('pointerdown', event => {
+    if (event.button !== 0 || matchMedia('(max-width: 860px)').matches) return;
+    pointerId = event.pointerId;
+    startX = event.clientX;
+    startWidth = visibleSidePanel().getBoundingClientRect().width;
+    resizer.setPointerCapture(pointerId);
+    document.body.classList.add('resizing-panel');
+    event.preventDefault();
+  });
+  resizer.addEventListener('pointermove', event => {
+    // The panel sits on the right, so dragging left makes it wider.
+    if (event.pointerId === pointerId) applySidePanelWidth(startWidth - (event.clientX - startX));
+  });
+  function finishResize(event) {
+    if (event.pointerId !== pointerId) return;
+    pointerId = null;
+    document.body.classList.remove('resizing-panel');
+    if (event.type === 'pointercancel') {
+      if (preferredWidth !== null) applySidePanelWidth(preferredWidth);
+      else region.style.removeProperty('--side-panel-width');
+    } else {
+      saveWidth(visibleSidePanel().getBoundingClientRect().width);
+    }
+    if (resizer.hasPointerCapture(event.pointerId)) resizer.releasePointerCapture(event.pointerId);
+  }
+  resizer.addEventListener('pointerup', finishResize);
+  resizer.addEventListener('pointercancel', finishResize);
+  resizer.addEventListener('lostpointercapture', finishResize);
+  resizer.addEventListener('dblclick', () => {
+    preferredWidth = null;
+    localStorage.removeItem(SIDE_PANEL_WIDTH_KEY);
+    region.style.removeProperty('--side-panel-width');
+    resizer.setAttribute('aria-valuenow', String(Math.round(visibleSidePanel().getBoundingClientRect().width)));
+  });
+  resizer.addEventListener('keydown', event => {
+    const current = visibleSidePanel().getBoundingClientRect().width;
+    const next = {ArrowLeft: current + 16, ArrowRight: current - 16, Home: SIDE_PANEL_MIN_WIDTH, End: 10000}[event.key];
+    if (next === undefined) return;
+    event.preventDefault();
+    saveWidth(next);
+  });
+  window.addEventListener('resize', () => {
+    if (pointerId === null && preferredWidth !== null) applySidePanelWidth(preferredWidth);
+  });
+}
+
 function setSidebarVisible(visible) {
   const shell = document.querySelector('.app-shell');
   if (matchMedia('(max-width: 860px)').matches) shell.classList.toggle('sidebar-open', visible);
@@ -409,8 +567,10 @@ function renderSidebar() {
     toggle.append(name);
     toggle.addEventListener('click', () => {
       state.openProjects[project.id] = !expanded;
+      state.activeProjectId = project.id;
       localStorage.setItem('aicenter.openProjects', JSON.stringify(state.openProjects));
       renderSidebar();
+      syncProjectTree();
     });
     const create = document.createElement('button');
     create.type = 'button';
@@ -488,15 +648,164 @@ function showSidebarMenu(event,items,position=null) {
   refreshIcons();
 }
 
-async function openDirectoryDialog(project) {
-  state.directoryProjectId=project.id;
-  const result=await api(`/projects/${encodeURIComponent(project.id)}/dirs`);
-  const extra=(result.data||[]).filter(item=>item.label!=='default').map(item=>`${item.label}（${item.mode}）`);
-  $('directory-existing').textContent=extra.length?`已有目录：${extra.join('、')}`:'这个项目目前只有默认目录。新目录由服务端创建，不需要填写服务器路径。';
-  $('directory-label').value='';
-  $('directory-mode').value='rw';
-  $('directory-dialog').showModal();
-  $('directory-label').focus();
+const projectTreeState = {projectId: null, expanded: new Set(), cache: new Map(), token: 0};
+
+function currentProjectForTree() {
+  const pid = state.activeProjectId || state.thread?.project_id || state.draftProject || null;
+  if (!pid) return null;
+  return (state.projects || []).find(project => project.id === pid) || {id: pid, title: '项目'};
+}
+
+async function fetchProjectTreeDir(projectId, relPath) {
+  const query = relPath ? `?path=${encodeURIComponent(relPath)}` : '';
+  const result = await api(`/projects/${encodeURIComponent(projectId)}/tree${query}`);
+  return result.entries || [];
+}
+
+function renderProjectTree() {
+  const container = $('project-tree');
+  if (!container) return;
+  container.replaceChildren();
+  const projectId = projectTreeState.projectId;
+  if (!projectId) return;
+  const rootEntries = projectTreeState.cache.get('');
+  if (!rootEntries) {
+    const loading = document.createElement('div');
+    loading.className = 'tree-empty';
+    loading.textContent = '加载中…';
+    container.append(loading);
+    return;
+  }
+  if (!rootEntries.length) {
+    const empty = document.createElement('div');
+    empty.className = 'tree-empty';
+    empty.textContent = '目录为空';
+    container.append(empty);
+    return;
+  }
+  const renderEntries = (entries, depth) => {
+    for (const entry of entries) {
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'tree-row';
+      row.style.paddingLeft = `${8 + depth * 14}px`;
+      row.title = entry.path;
+      const isDir = entry.type === 'dir';
+      const expanded = isDir && projectTreeState.expanded.has(entry.path);
+      if (isDir) {
+        const chev = document.createElement('i');
+        chev.className = 'tree-chevron';
+        chev.dataset.lucide = expanded ? 'chevron-down' : 'chevron-right';
+        row.append(chev);
+      } else {
+        const spacer = document.createElement('span');
+        spacer.className = 'tree-chevron';
+        row.append(spacer);
+      }
+      const icon = document.createElement('i');
+      icon.className = 'tree-icon';
+      icon.dataset.lucide = isDir ? 'folder' : 'file-text';
+      const name = document.createElement('span');
+      name.className = 'tree-name';
+      name.textContent = entry.name;
+      row.append(icon, name);
+      if (isDir) {
+        row.addEventListener('click', async () => {
+          if (projectTreeState.expanded.has(entry.path)) {
+            projectTreeState.expanded.delete(entry.path);
+            renderProjectTree();
+            return;
+          }
+          projectTreeState.expanded.add(entry.path);
+          if (!projectTreeState.cache.has(entry.path)) {
+            const token = projectTreeState.token;
+            try {
+              const children = await fetchProjectTreeDir(projectId, entry.path);
+              if (token !== projectTreeState.token) return;
+              projectTreeState.cache.set(entry.path, children);
+            } catch (error) {
+              if (token !== projectTreeState.token) return;
+              projectTreeState.expanded.delete(entry.path);
+              showRuntimeNote(error.message);
+            }
+          }
+          renderProjectTree();
+        });
+      } else {
+        row.addEventListener('click', () => openWorkspaceFile(entry.path, projectId));
+      }
+      container.append(row);
+      if (expanded) {
+        const children = projectTreeState.cache.get(entry.path);
+        if (children && children.length) {
+          renderEntries(children, depth + 1);
+        } else if (children) {
+          const empty = document.createElement('div');
+          empty.className = 'tree-empty';
+          empty.style.paddingLeft = `${24 + (depth + 1) * 14}px`;
+          empty.textContent = '空目录';
+          container.append(empty);
+        }
+      }
+    }
+  };
+  renderEntries(rootEntries, 0);
+  if (window.lucide) lucide.createIcons({root: container});
+}
+
+async function syncProjectTree(force = false) {
+  const pane = $('sidebar-tree-pane');
+  const resizer = $('sidebar-tree-resizer');
+  const heading = $('project-tree-heading');
+  const container = $('project-tree');
+  if (!heading || !container) return;
+  const project = currentProjectForTree();
+  if (!project) {
+    projectTreeState.projectId = null;
+    projectTreeState.expanded.clear();
+    projectTreeState.cache.clear();
+    if (pane) pane.hidden = true;
+    if (resizer) resizer.hidden = true;
+    heading.hidden = true;
+    container.hidden = true;
+    return;
+  }
+  const changed = projectTreeState.projectId !== project.id;
+  if (!changed && !force) return;
+  projectTreeState.projectId = project.id;
+  if (changed) {
+    projectTreeState.expanded.clear();
+  }
+  projectTreeState.cache.clear();
+  $('project-tree-title').textContent = `目录 · ${project.title || '项目'}`;
+  if (pane) pane.hidden = false;
+  if (resizer) resizer.hidden = false;
+  heading.hidden = false;
+  container.hidden = false;
+  renderProjectTree();
+  const token = ++projectTreeState.token;
+  try {
+    const entries = await fetchProjectTreeDir(project.id, '');
+    if (token !== projectTreeState.token) return;
+    projectTreeState.cache.set('', entries);
+    for (const expandedPath of [...projectTreeState.expanded]) {
+      try {
+        const children = await fetchProjectTreeDir(project.id, expandedPath);
+        if (token !== projectTreeState.token) return;
+        projectTreeState.cache.set(expandedPath, children);
+      } catch {
+        projectTreeState.expanded.delete(expandedPath);
+      }
+    }
+    renderProjectTree();
+  } catch (error) {
+    if (token !== projectTreeState.token) return;
+    container.replaceChildren();
+    const err = document.createElement('div');
+    err.className = 'tree-empty';
+    err.textContent = '目录载入失败';
+    container.append(err);
+  }
 }
 
 const MODEL_TIERS=[['tier-planner','tier_planner','规划'],['tier-coder','tier_coder_bulk','批量编码'],['tier-fast','tier_fast_iot','快速'],['tier-review','tier_reviewer','审查']];
@@ -544,15 +853,70 @@ function syncRouteForm() {
   applyRouteVisibility(routeUsesDifferentModels(modelCatalog.tiers));
 }
 
+function modelFormError(message, ok=false) {
+  const note=$('model-form-error');
+  note.hidden=!message;
+  note.textContent=message||'';
+  note.classList.toggle('ok', !!message && ok);
+  if (message) note.scrollIntoView({block:'nearest'});
+}
+
+function modelErrorText(message) {
+  const text=String(message||'');
+  if (text.includes('secret must')) return '密钥需要 8 到 4096 个字符';
+  if (text.includes('could not be resolved')) return '接口地址无法解析，请检查域名';
+  if (text.includes('must be https')) return '接口地址必须是 https，且不能带账号或密码';
+  if (text.includes('private or local')||text.includes('local or metadata')) return '接口地址不能指向本机或内网';
+  if (text.includes('model name')) return '模型名需要 1 到 120 个字符，且不能换行';
+  if (text.includes('model list was rejected')) return '密钥被接口拒绝，或这个地址不提供模型列表';
+  if (text.includes('model list could not be reached')) return '服务器访问不了这个接口';
+  if (text.includes('must not redirect')) return '模型列表不能通过跳转返回';
+  if (text.includes('model list request failed')) return '获取模型列表失败';
+  if (text.includes('not understood') || text.includes('too large')) return '接口返回的内容不是可用的模型列表';
+  if (text.includes('at most 100')) return '一次最多添加 100 个模型';
+  if (text.includes('at least one model')) return '先勾选要添加的模型';
+  return text;
+}
+
+function applyModelFormMode() {
+  const editing = !!$('model-form').dataset.providerId;
+  $('model-discover-actions').hidden = editing;
+  if (editing) $('model-choices').hidden = true;
+  $('model-id-label').textContent = editing ? '模型' : '或直接填写模型名';
+  $('model-form-submit').textContent = editing ? '保存模型' : '添加这个模型';
+  $('model-form-hint').textContent = editing
+    ? '编辑时密钥留空则保持原密钥。模型名、接口地址和备注可以改。'
+    : '先填写 https 接口地址和密钥，获取模型列表后勾选要添加的。密钥至少 8 个字符。如果接口没有名单，也可以直接填写一个模型名。';
+}
+
+function clearModelChoices() {
+  $('model-choice-list').replaceChildren();
+  $('model-choice-count').textContent = '';
+  $('model-choices').hidden = true;
+}
+
+function selectedModelChoices() {
+  return [...$('model-choice-list').querySelectorAll('input[type="checkbox"]:checked')].map(input => input.value);
+}
+
+function updateModelChoiceCount() {
+  const selected = selectedModelChoices().length;
+  const total = $('model-choice-list').querySelectorAll('input[type="checkbox"]:not(:disabled)').length;
+  $('model-choice-count').textContent = total ? `可选 ${total} 个，已选 ${selected} 个` : '没有可添加的新模型';
+  $('model-choice-add').disabled = selected === 0;
+  $('model-choice-all').textContent = selected && selected === total ? '取消全选' : '全选';
+}
+
 function resetModelForm() {
   $('model-form-title').textContent='添加模型';
   $('model-name').value='';
   $('model-base').value='';
   $('model-id').value='';
   $('model-secret').value='';
-  $('model-secret').required=true;
-  $('model-secret').placeholder='添加时必填';
   delete $('model-form').dataset.providerId;
+  clearModelChoices();
+  applyModelFormMode();
+  modelFormError('');
 }
 
 function renderModelList() {
@@ -585,9 +949,10 @@ function renderModelList() {
       $('model-base').value=provider.base_url;
       $('model-name').value=provider.display_name===provider.model?'':provider.display_name;
       $('model-secret').value='';
-      $('model-secret').required=false;
-      $('model-secret').placeholder='留空则保持原密钥';
       $('model-form').dataset.providerId=provider.id;
+      clearModelChoices();
+      applyModelFormMode();
+      modelFormError('');
     });
     const remove=document.createElement('button');
     remove.type='button';
@@ -673,9 +1038,45 @@ function fillAccountSettings() {
 
 let archivedSettingsRequest = 0;
 
+function setArchivedNote(message, ok = false) {
+  const note = $('settings-archived-note');
+  note.hidden = !message;
+  note.classList.toggle('ok', !!ok);
+  note.textContent = message || '';
+}
+
+async function deleteArchivedThread(thread) {
+  const title = thread.title || '未命名聊天';
+  let preview;
+  try {
+    preview = await api(`/threads/${encodeURIComponent(thread.id)}/delete-preview`);
+  } catch (error) {
+    setArchivedNote(error.message);
+    return;
+  }
+  if (preview.blocker) {
+    const reason = {running:'仍在运行',queued:'还在排队',dispatching:'正在派发',unknown:'结果未确认',reconcile:'正在对账',waiting_approval:'有待处理的审批'}[preview.blocker] || preview.blocker;
+    setArchivedNote(`这条聊天${reason}，不能删除`);
+    return;
+  }
+  const scope = [preview.workspace].filter(Boolean);
+  if (!window.confirm(`永久删除「${title}」？删除后不能恢复。\n范围：\n${scope.join('\n')}`)) return;
+  try {
+    await api(`/threads/${encodeURIComponent(thread.id)}`, {method:'DELETE'});
+  } catch (error) {
+    setArchivedNote(error.message);
+    return;
+  }
+  if (state.selected === thread.id) openDraft(thread.project_id || null);
+  await loadSidebar();
+  await renderArchivedSettings();
+  setArchivedNote('已删除这条聊天', true);
+}
+
 async function renderArchivedSettings() {
   const list = $('settings-archived-list');
   const request = ++archivedSettingsRequest;
+  setArchivedNote('');
   list.replaceChildren();
   const pending = document.createElement('p');
   pending.textContent = '正在读取已归档的聊天';
@@ -697,6 +1098,8 @@ async function renderArchivedSettings() {
       const name = document.createElement('span');
       const project = state.projects.find(item => item.id === thread.project_id);
       name.textContent = project ? `${thread.title || '未命名聊天'} · ${project.title}` : (thread.title || '未命名聊天');
+      const actions = document.createElement('div');
+      actions.className = 'settings-archived-actions';
       const restore = document.createElement('button');
       restore.type = 'button';
       restore.textContent = '恢复';
@@ -704,11 +1107,17 @@ async function renderArchivedSettings() {
         try {
           await jsonPost(`/threads/${encodeURIComponent(thread.id)}/unarchive`, {});
           await loadSidebar();
-          renderArchivedSettings();
-          showRuntimeNote('已恢复这条聊天');
-        } catch (error) { showRuntimeNote(error.message); }
+          await renderArchivedSettings();
+          setArchivedNote('已恢复这条聊天', true);
+        } catch (error) { setArchivedNote(error.message); }
       });
-      row.append(name, restore);
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'danger';
+      remove.textContent = '删除';
+      remove.addEventListener('click', () => deleteArchivedThread(thread));
+      actions.append(restore, remove);
+      row.append(name, actions);
       list.append(row);
     }
   } catch (error) {
@@ -730,16 +1139,104 @@ async function openSettings(page = 'general') {
   refreshIcons();
 }
 
+async function discoverModels() {
+  const base = $('model-base').value.trim();
+  const secret = $('model-secret').value;
+  modelFormError('');
+  clearModelChoices();
+  if (!base.startsWith('https://')) { modelFormError('请填写以 https:// 开头的接口地址'); $('model-base').focus(); return; }
+  if (secret.length < 8) { modelFormError('获取模型列表要填写密钥，至少 8 个字符'); $('model-secret').focus(); return; }
+  $('model-discover').disabled = true;
+  let result;
+  try {
+    result = await jsonPost('/model-providers/discover', {base_url: base, secret});
+  } catch (error) {
+    modelFormError(modelErrorText(error.message));
+    return;
+  } finally {
+    $('model-discover').disabled = false;
+  }
+  const names = result.models || [];
+  const owned = new Set(modelCatalog.providers.filter(provider => provider.base_url === base).map(provider => provider.model));
+  const list = $('model-choice-list');
+  if (!names.length) {
+    modelFormError('这个接口没有返回可选模型。可以直接填写一个模型名。');
+    return;
+  }
+  for (const name of names) {
+    const label = document.createElement('label');
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.value = name;
+    const already = owned.has(name);
+    input.disabled = already;
+    input.addEventListener('change', updateModelChoiceCount);
+    const text = document.createElement('span');
+    text.textContent = already ? `${name}（已添加）` : name;
+    if (already) text.className = 'added';
+    label.append(input, text);
+    list.append(label);
+  }
+  $('model-choices').hidden = false;
+  updateModelChoiceCount();
+  if (result.truncated) modelFormError('接口返回的模型很多，这里只列出前 500 个。', true);
+}
+
+async function addSelectedModels() {
+  const models = selectedModelChoices();
+  const base = $('model-base').value.trim();
+  const secret = $('model-secret').value;
+  modelFormError('');
+  if (!models.length) { modelFormError('先勾选要添加的模型'); return; }
+  if (models.length > 100) { modelFormError('一次最多添加 100 个模型'); return; }
+  if (!base.startsWith('https://')) { modelFormError('请填写以 https:// 开头的接口地址'); return; }
+  if (secret.length < 8) { modelFormError('添加模型时要填写密钥，至少 8 个字符'); return; }
+  $('model-choice-add').disabled = true;
+  let result;
+  try {
+    result = await jsonPost('/model-providers/batch', {
+      base_url: base,
+      secret,
+      models,
+      display_name: $('model-name').value.trim(),
+    });
+  } catch (error) {
+    modelFormError(modelErrorText(error.message));
+    updateModelChoiceCount();
+    return;
+  }
+  await loadModelCatalog();
+  const added = (result.added || []).map(item => item.model);
+  const skipped = result.skipped || [];
+  clearModelChoices();
+  const parts = [];
+  if (added.length) parts.push(`已添加 ${added.length} 个模型`);
+  if (skipped.length) parts.push(`${skipped.length} 个已经在列表中`);
+  modelFormError(parts.join('，') || '没有新的模型被添加', true);
+  $('model-list').scrollIntoView({block:'nearest'});
+}
+
 async function saveModelSettings() {
   const providerId=$('model-form').dataset.providerId;
   const secret=$('model-secret').value;
   const model=$('model-id').value.trim();
-  const body={display_name:$('model-name').value.trim()||model,base_url:$('model-base').value.trim(),model};
+  const base=$('model-base').value.trim();
+  modelFormError('');
+  if (!model) { modelFormError('请填写模型名'); $('model-id').focus(); return; }
+  if (!base.startsWith('https://')) { modelFormError('请填写以 https:// 开头的接口地址'); $('model-base').focus(); return; }
+  if (!providerId && secret.length<8) { modelFormError('添加模型时要填写密钥，至少 8 个字符'); $('model-secret').focus(); return; }
+  const body={display_name:$('model-name').value.trim()||model,base_url:base,model};
   if (secret) body.secret=secret;
-  await jsonPost(providerId?`/model-providers/${encodeURIComponent(providerId)}`:'/model-providers',body);
+  try {
+    await jsonPost(providerId?`/model-providers/${encodeURIComponent(providerId)}`:'/model-providers',body);
+  } catch (error) {
+    modelFormError(modelErrorText(error.message));
+    return;
+  }
   resetModelForm();
   await loadModelCatalog();
-  showRuntimeNote('模型已保存');
+  modelFormError(providerId?'模型已更新，并出现在上面的列表中':'模型已添加，并出现在上面的列表中', true);
+  $('model-list').scrollIntoView({block:'nearest'});
 }
 
 async function saveModelTiers() {
@@ -771,8 +1268,176 @@ async function confirmDelete(path,message) {
 
 function openRenameDialog(kind,entity) {
   state.renameContext={kind,id:entity.id};
-  $('rename-heading').textContent=kind==='project'?'Rename project':'Rename chat';
-  $('rename-input').value=entity.title||'';$('rename-dialog').showModal();$('rename-input').focus();$('rename-input').select();
+  const project=kind==='project';
+  $('rename-heading').textContent=project?'编辑项目':'Rename chat';
+  $('rename-name-label').textContent=project?'项目名称':'Name';
+  $('rename-input').value=entity.title||'';
+  $('rename-dialog').showModal();
+  $('rename-input').focus();
+  $('rename-input').select();
+}
+
+const terminalView={projectId:null,title:'',sessionId:null,offset:0,token:0,term:null,fit:null,pendingInput:'',inputBusy:false,resizeTimer:null,observer:null,cols:0,rows:0};
+
+function ensureTerminalWidget() {
+  if (terminalView.term) return;
+  if (typeof Terminal === 'undefined' || typeof FitAddon === 'undefined') {
+    throw new Error('终端组件没有载入，请刷新页面');
+  }
+  const term = new Terminal({
+    cursorBlink: true,
+    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+    fontSize: 13,
+    scrollback: 5000,
+    theme: {background: '#18211d', foreground: '#e6efe9', cursor: '#9ad7b4', selectionBackground: '#3a4a42'},
+  });
+  const fit = new FitAddon.FitAddon();
+  term.loadAddon(fit);
+  term.open($('terminal-host'));
+  term.onData(data => queueTerminalInput(data));
+  terminalView.term = term;
+  terminalView.fit = fit;
+  terminalView.observer = new ResizeObserver(() => {
+    clearTimeout(terminalView.resizeTimer);
+    terminalView.resizeTimer = setTimeout(syncTerminalSize, 120);
+  });
+  terminalView.observer.observe($('terminal-host'));
+}
+
+function terminalFitSize() {
+  terminalView.fit.fit();
+  return {cols: terminalView.term.cols, rows: terminalView.term.rows};
+}
+
+async function syncTerminalSize() {
+  if (!terminalView.sessionId || $('terminal-panel').hidden) return;
+  const {cols, rows} = terminalFitSize();
+  if (cols === terminalView.cols && rows === terminalView.rows) return;
+  terminalView.cols = cols;
+  terminalView.rows = rows;
+  try {
+    await jsonPost(`/terminal/${encodeURIComponent(terminalView.sessionId)}/resize`, {cols, rows});
+  } catch (error) {
+    showRuntimeNote(error.message);
+  }
+}
+
+function queueTerminalInput(data) {
+  terminalView.pendingInput += data;
+  flushTerminalInput();
+}
+
+async function flushTerminalInput() {
+  if (terminalView.inputBusy) return;
+  terminalView.inputBusy = true;
+  try {
+    while (terminalView.pendingInput && terminalView.sessionId) {
+      const chunk = [...terminalView.pendingInput].slice(0, 2000).join('');
+      terminalView.pendingInput = terminalView.pendingInput.slice(chunk.length);
+      await jsonPost(`/terminal/${encodeURIComponent(terminalView.sessionId)}/input`, {data: chunk});
+    }
+  } catch (error) {
+    terminalView.pendingInput = '';
+    showRuntimeNote(error.message);
+  } finally {
+    terminalView.inputBusy = false;
+  }
+}
+
+function base64Bytes(text) {
+  const binary = atob(text);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+  return bytes;
+}
+
+async function pumpTerminalOutput(token) {
+  let failures = 0;
+  while (token === terminalView.token && terminalView.sessionId) {
+    try {
+      const sessionId = terminalView.sessionId;
+      const result = await api(`/terminal/${encodeURIComponent(sessionId)}/output?after=${terminalView.offset}&wait=15`);
+      if (token !== terminalView.token) return;
+      failures = 0;
+      if (result.dropped) terminalView.term.write('\r\n[较早的输出已超出保留范围]\r\n');
+      if (result.data) terminalView.term.write(base64Bytes(result.data));
+      terminalView.offset = result.offset;
+      if (result.closed) {
+        const code = result.exitCode == null ? '' : `，退出码 ${result.exitCode}`;
+        terminalView.term.write(`\r\n\x1b[90m[终端已结束${code}。再次点击 Open with terminal 可以新开一个]\x1b[0m\r\n`);
+        terminalView.sessionId = null;
+        return;
+      }
+    } catch (error) {
+      if (token !== terminalView.token) return;
+      failures += 1;
+      if (failures >= 3) {
+        terminalView.term.write(`\r\n\x1b[31m[连接中断：${error.message}]\x1b[0m\r\n`);
+        terminalView.sessionId = null;
+        return;
+      }
+      await new Promise(resolve => setTimeout(resolve, 1000));
+    }
+  }
+}
+
+function showTerminalPanel(visible) {
+  $('terminal-panel').hidden = !visible;
+}
+
+async function detachTerminal(endSession) {
+  terminalView.token += 1;
+  const sessionId = terminalView.sessionId;
+  terminalView.sessionId = null;
+  terminalView.pendingInput = '';
+  if (endSession && sessionId) {
+    try {
+      await jsonPost(`/terminal/${encodeURIComponent(sessionId)}/close`, {});
+    } catch (error) {
+      showRuntimeNote(error.message);
+    }
+  }
+}
+
+async function openProjectTerminal(project) {
+  if (!confirmDiscardFileEdits()) return;
+  closeFileViewer();
+  // The previous shell, if any, keeps running on the server until it goes idle.
+  // Opening the same project again attaches to it and replays its output.
+  await detachTerminal(false);
+  if (terminalView.term) terminalView.term.reset();
+  terminalView.projectId = project.id;
+  state.activeProjectId = project.id;
+  syncProjectTree();
+  terminalView.title = project.title || '项目';
+  $('terminal-title').textContent = `终端 · ${terminalView.title}`;
+  showTerminalPanel(true);
+  try {
+    ensureTerminalWidget();
+  } catch (error) {
+    showRuntimeNote(error.message);
+    return;
+  }
+  const token = ++terminalView.token;
+  const {cols, rows} = terminalFitSize();
+  try {
+    const session = await jsonPost(`/projects/${encodeURIComponent(project.id)}/terminal`, {cols, rows});
+    if (token !== terminalView.token) return;
+    terminalView.sessionId = session.id;
+    terminalView.offset = 0;
+    terminalView.cols = cols;
+    terminalView.rows = rows;
+    terminalView.term.focus();
+    pumpTerminalOutput(token);
+  } catch (error) {
+    if (token !== terminalView.token) return;
+    terminalView.term.write(`\x1b[31m${error.message}\x1b[0m\r\n`);
+  }
+}
+
+function hideTerminalPanel() {
+  detachTerminal(false);
+  showTerminalPanel(false);
 }
 
 function openProjectMenu(event,project) {
@@ -780,7 +1445,7 @@ function openProjectMenu(event,project) {
   showSidebarMenu(event,[
     {label:pinned?'Unpin':'Pin',icon:'pin',action:()=>{state.projectPins[project.id]=!pinned;localStorage.setItem('aicenter.projectPins',JSON.stringify(state.projectPins));renderSidebar();}},
     {label:'Edit',icon:'settings',action:()=>openRenameDialog('project',project)},
-    {label:'添加目录',icon:'folder-plus',action:()=>openDirectoryDialog(project)},
+    {label:'Open with terminal',icon:'terminal',action:()=>openProjectTerminal(project)},
     {label:'Archive chats',icon:'archive',action:async()=>{await jsonPost(`/projects/${encodeURIComponent(project.id)}/archive-chats`,{});await loadSidebar();}},
     {separator:true},
     {label:'Remove project',icon:'x',danger:true,action:async()=>{if(!window.confirm(`Remove project “${project.title}”? Its chats will remain as standalone chats.`))return;await api(`/projects/${encodeURIComponent(project.id)}`,{method:'DELETE'});await loadSidebar();}},
@@ -901,12 +1566,15 @@ async function refreshStoppedTask(threadId) {
 }
 
 function openDraft(projectId = null, visit = true) {
+  if (!confirmDiscardFileEdits()) return;
   setAutomationVisible(false);
   rememberScroll();
   state.viewGeneration++;
   state.selected = null;
   state.thread = null;
   state.draftProject = projectId;
+  state.activeProjectId = projectId || null;
+  syncProjectTree();
   state.activeTurnId = null;
   state.items.clear();
   state.commands = [];
@@ -1027,12 +1695,17 @@ function ingestEvent(event) {
 }
 
 async function openThread(threadId, visit = true) {
+  if (threadId !== state.selected && !confirmDiscardFileEdits()) return;
   setAutomationVisible(false);
   state.viewGeneration++;
   if (state.selected !== threadId) rememberScroll();
   if (state.selected !== threadId) closeFileViewer();
   state.selected = threadId;
   state.thread = state.threads.find(thread => thread.id === threadId) || null;
+  if (state.thread) {
+    state.activeProjectId = state.thread.project_id || null;
+    syncProjectTree();
+  }
   renderComposerModes();
   localStorage.setItem('aicenter.thread', threadId);
   state.items.clear();
@@ -1052,6 +1725,8 @@ async function openThread(threadId, visit = true) {
     if (state.selected !== threadId) return;
     state.thread = detail.thread;
     state.draftProject = detail.thread.project_id;
+    state.activeProjectId = detail.thread.project_id || null;
+    syncProjectTree();
     state.commands = detail.commands || [];
     state.lastSeq = detail.eventHead || 0;
     state.epoch = detail.streamEpoch || 1;
@@ -1655,20 +2330,186 @@ function linkWorkspaceMentions(container) {
   }
 }
 
+const EDITABLE_TEXT_MAX_BYTES = 2 * 1024 * 1024;
+const PREVIEWABLE_TEXT_EXT = new Set(['md', 'markdown', 'html', 'htm']);
+// The textarea is removed from the DOM when the viewer shows another view, so keep a reference.
+let fileEditorEl = null;
+let fileEdit = null;
+
+function ensureFileEditor() {
+  if (fileEditorEl) return fileEditorEl;
+  const editor = document.createElement('textarea');
+  editor.className = 'file-editor';
+  editor.spellcheck = false;
+  editor.addEventListener('input', () => {
+    refreshFileEditUi();
+    setFileEditStatus(fileEditDirty() ? '有未保存的修改' : '');
+  });
+  editor.addEventListener('keydown', event => {
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
+      event.preventDefault();
+      saveFileEdit();
+      return;
+    }
+    if (event.key === 'Tab' && !event.shiftKey && !editor.readOnly) {
+      event.preventDefault();
+      editor.setRangeText('  ', editor.selectionStart, editor.selectionEnd, 'end');
+      editor.dispatchEvent(new Event('input'));
+    }
+  });
+  fileEditorEl = editor;
+  return editor;
+}
+
+function fileEditDirty() {
+  return !!fileEdit && !fileEdit.readOnly && !!fileEditorEl && fileEditorEl.value !== fileEdit.savedText;
+}
+
+function confirmDiscardFileEdits() {
+  return !fileEditDirty() || window.confirm('这个文件有未保存的修改，确定放弃吗？');
+}
+
+function setFileEditStatus(message, tone = '') {
+  const status = $('file-editor-status');
+  status.textContent = message;
+  status.dataset.tone = tone;
+}
+
+function refreshFileEditUi() {
+  const bar = $('file-editor-bar');
+  if (!fileEdit) {
+    bar.hidden = true;
+    return;
+  }
+  bar.hidden = false;
+  const toggle = $('file-mode-toggle');
+  toggle.hidden = !PREVIEWABLE_TEXT_EXT.has(fileEdit.extension);
+  toggle.textContent = fileEdit.mode === 'edit' ? '预览' : '编辑';
+  $('file-save').hidden = !!fileEdit.readOnly;
+  $('file-save').disabled = !fileEditDirty() || fileEdit.saving;
+}
+
+function relativeAssetPath(url) {
+  return url.slice(url.indexOf('/assets/') + '/assets/'.length).split('/').map(segment => decodeURIComponent(segment)).join('/');
+}
+
+function renderFileEditView() {
+  if (!fileEdit) return;
+  const body = $('file-viewer-body');
+  const editor = ensureFileEditor();
+  if (fileEdit.mode === 'edit') {
+    body.classList.add('editing');
+    body.replaceChildren(editor);
+    return;
+  }
+  body.classList.remove('editing');
+  if (fileEdit.extension === 'html' || fileEdit.extension === 'htm') {
+    // The preview loads the saved file through the workspace route, so its content security policy applies.
+    const frame = document.createElement('iframe');
+    frame.className = 'html-preview-frame';
+    frame.title = fileEdit.name;
+    frame.sandbox = 'allow-scripts';
+    frame.src = fileEdit.url;
+    body.replaceChildren(frame);
+    if (fileEditDirty()) setFileEditStatus('预览显示的是已保存的版本', '');
+    return;
+  }
+  const article = document.createElement('div');
+  article.className = 'assistant-body';
+  renderMarkdown(article, editor.value, true);
+  body.replaceChildren(article);
+}
+
+function projectAssetURL(projectId, reference) {
+  if (!projectId || typeof reference !== 'string') return null;
+  const clean = reference.replaceAll('\\', '/').replace(/^\/+/, '');
+  if (!clean) return null;
+  const encodedPath = clean.split('/').filter(Boolean).map(segment => encodeURIComponent(segment)).join('/');
+  return `/api/v1/projects/${encodeURIComponent(projectId)}/assets/${encodedPath}`;
+}
+
+function openEditableFile(file) {
+  const editor = ensureFileEditor();
+  const readOnly = file.readOnly || !file.mtimeNs;
+  fileEdit = {
+    threadId: file.threadId,
+    projectId: file.projectId || null,
+    reference: file.reference,
+    url: file.url,
+    name: file.name,
+    extension: file.extension,
+    relative: relativeAssetPath(file.url),
+    savedText: file.text,
+    mtimeNs: file.mtimeNs,
+    readOnly,
+    saving: false,
+    mode: PREVIEWABLE_TEXT_EXT.has(file.extension) ? 'preview' : 'edit',
+  };
+  editor.value = file.text;
+  editor.readOnly = readOnly;
+  setFileEditStatus(file.readOnly ? '文件超过 2 MB，只能查看' : !file.mtimeNs ? '无法获取文件版本，只能查看' : '', '');
+  renderFileEditView();
+  refreshFileEditUi();
+}
+
+function fileSaveErrorText(error) {
+  if (error.message === 'file changed on disk') return '文件已在别处被修改（例如 Codex 正在写入）。点「重新载入」可以看到最新内容，但会丢掉这里未保存的修改。';
+  if (error.message === 'file not found') return '文件已不存在，无法保存';
+  return `保存失败：${error.message}`;
+}
+
+async function saveFileEdit() {
+  const context = fileEdit;
+  if (!context || context.readOnly || context.saving || !fileEditDirty()) return;
+  const text = fileEditorEl.value;
+  context.saving = true;
+  setFileEditStatus('保存中…');
+  refreshFileEditUi();
+  try {
+    const saveEndpoint = context.projectId
+      ? `/projects/${encodeURIComponent(context.projectId)}/asset-save`
+      : `/threads/${encodeURIComponent(context.threadId)}/asset-save`;
+    const result = await jsonPost(saveEndpoint, {
+      path: context.relative,
+      content: text,
+      baseMtimeNs: context.mtimeNs,
+    });
+    if (fileEdit !== context) return;
+    context.savedText = text;
+    context.mtimeNs = result.mtimeNs;
+    setFileEditStatus('已保存', 'ok');
+  } catch (error) {
+    if (fileEdit !== context) return;
+    setFileEditStatus(fileSaveErrorText(error), 'error');
+  } finally {
+    if (fileEdit === context) {
+      context.saving = false;
+      refreshFileEditUi();
+    }
+  }
+}
+
 function closeFileViewer() {
   fileViewToken += 1;
+  fileEdit = null;
   const viewer = $('file-viewer');
   if (!viewer) return;
   viewer.hidden = true;
-  $('file-viewer-body')?.replaceChildren();
+  const body = $('file-viewer-body');
+  body?.classList.remove('editing');
+  body?.replaceChildren();
+  $('file-editor-bar').hidden = true;
 }
 
-async function openWorkspaceFile(reference) {
-  const url = workspaceAssetURL(reference);
+async function openWorkspaceFile(reference, projectId = null) {
+  const url = projectId ? projectAssetURL(projectId, reference) : workspaceAssetURL(reference);
   if (!url) {
     showRuntimeNote('这个文件不在当前聊天的目录里');
     return;
   }
+  if (!confirmDiscardFileEdits()) return;
+  fileEdit = null;
+  hideTerminalPanel();
   const token = ++fileViewToken;
   const name = decodeURIComponent(url.split('/').pop() || reference);
   const extension = name.split('.').pop().toLowerCase();
@@ -1688,7 +2529,7 @@ async function openWorkspaceFile(reference) {
       body.replaceChildren(image);
       return;
     }
-    if (['html', 'htm', 'pdf'].includes(extension)) {
+    if (extension === 'pdf') {
       if (token !== fileViewToken) return;
       const frame = document.createElement('iframe');
       frame.className = 'html-preview-frame';
@@ -1701,6 +2542,26 @@ async function openWorkspaceFile(reference) {
     const response = await fetch(OFFICE_EXT.has(extension) ? `${url}?view=page` : url, {credentials: 'same-origin'});
     if (token !== fileViewToken) return;
     if (!response.ok) throw new Error(response.status === 404 ? '文件不存在' : response.status === 413 ? '文件太大，无法在页面里打开' : response.status === 415 ? '这个文件已找到，但当前环境不能把它转成页面' : '无法打开这个文件');
+    if (TEXT_EXT.has(extension)) {
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      if (token !== fileViewToken) return;
+      if (bytes.subarray(0, 8000).includes(0)) {
+        body.textContent = '文件已找到。这个格式没有可显示的页面内容。';
+        return;
+      }
+      openEditableFile({
+        threadId: state.selected,
+        projectId,
+        reference,
+        url,
+        name,
+        extension,
+        text: new TextDecoder().decode(bytes),
+        mtimeNs: response.headers.get('X-Asset-Mtime-Ns'),
+        readOnly: bytes.length > EDITABLE_TEXT_MAX_BYTES,
+      });
+      return;
+    }
     const type = response.headers.get('Content-Type') || '';
     if (type.includes('text/html') || OFFICE_EXT.has(extension)) {
       const article = document.createElement('div');
@@ -2392,6 +3253,8 @@ async function createAutomation(event) {
 
 function bindUI() {
   bindSidebarResize();
+  bindSidePanelResize();
+  bindSidebarTreeResize();
   $('add-menu-button').addEventListener('click',()=>{
     const menu=$('add-menu');
     menu.hidden=!menu.hidden;
@@ -2493,8 +3356,18 @@ function bindUI() {
     await fetch(`${API}/auth/logout`,{method:'POST',credentials:'same-origin'});
     location.reload();
   });
-  $('model-form').addEventListener('submit',event=>{event.preventDefault();saveModelSettings().catch(error=>showRuntimeNote(error.message));});
+  $('model-form').addEventListener('submit',event=>{event.preventDefault();saveModelSettings().catch(error=>modelFormError(modelErrorText(error.message)));});
   $('model-form-reset').addEventListener('click',resetModelForm);
+  $('model-discover').addEventListener('click',()=>discoverModels().catch(error=>modelFormError(modelErrorText(error.message))));
+  $('model-choice-add').addEventListener('click',()=>addSelectedModels().catch(error=>modelFormError(modelErrorText(error.message))));
+  $('model-choice-all').addEventListener('click',()=>{
+    const boxes=[...$('model-choice-list').querySelectorAll('input[type="checkbox"]:not(:disabled)')];
+    const check=boxes.some(input=>!input.checked);
+    for (const input of boxes) input.checked=check;
+    updateModelChoiceCount();
+  });
+  $('model-base').addEventListener('input',clearModelChoices);
+  $('model-secret').addEventListener('input',clearModelChoices);
   $('model-route-enabled').addEventListener('change',()=>{
     if ($('model-route-enabled').checked) {
       const shared=$('tier-shared').value;
@@ -2503,15 +3376,12 @@ function bindUI() {
     applyRouteVisibility($('model-route-enabled').checked);
   });
   $('model-tiers-save').addEventListener('click',()=>{saveModelTiers().catch(error=>showRuntimeNote(error.message));});
-  $('directory-cancel').addEventListener('click',()=>$('directory-dialog').close());
-  $('directory-form').addEventListener('submit',async event=>{
-    event.preventDefault();
-    const projectId=state.directoryProjectId;
-    try{
-      await jsonPost(`/projects/${encodeURIComponent(projectId)}/dirs`,{label:$('directory-label').value.trim(),mode:$('directory-mode').value});
-      $('directory-dialog').close();
-      showRuntimeNote('目录已添加');
-    }catch(error){showRuntimeNote(error.message);}
+  $('project-tree-refresh').addEventListener('click',()=>syncProjectTree(true));
+  $('terminal-hide').addEventListener('click',hideTerminalPanel);
+  $('terminal-end').addEventListener('click',async()=>{
+    await detachTerminal(true);
+    if(terminalView.term)terminalView.term.reset();
+    showTerminalPanel(false);
   });
   $('rename-cancel').addEventListener('click',()=>$('rename-dialog').close());
   $('rename-form').addEventListener('submit',async event=>{event.preventDefault();try{await renameEntity();}catch(error){showRuntimeNote(error.message);}});
@@ -2538,7 +3408,27 @@ function bindUI() {
   $('forward').addEventListener('click',()=>navigate(1));
   $('notifications-button').addEventListener('click',showNotifications);
   $('more-button').addEventListener('click',showMore);
-  $('file-viewer-close').addEventListener('click', closeFileViewer);
+  $('file-viewer-close').addEventListener('click', () => { if (confirmDiscardFileEdits()) closeFileViewer(); });
+  $('file-save').addEventListener('click', saveFileEdit);
+  $('file-mode-toggle').addEventListener('click', () => {
+    if (!fileEdit) return;
+    fileEdit.mode = fileEdit.mode === 'edit' ? 'preview' : 'edit';
+    renderFileEditView();
+    refreshFileEditUi();
+  });
+  $('file-reload').addEventListener('click', () => {
+    if (!fileEdit) return;
+    if (fileEditDirty() && !window.confirm('重新载入会丢掉未保存的修改，确定吗？')) return;
+    const reference = fileEdit.reference;
+    const projectId = fileEdit.projectId;
+    fileEdit = null;
+    openWorkspaceFile(reference, projectId);
+  });
+  window.addEventListener('beforeunload', event => {
+    if (!fileEditDirty()) return;
+    event.preventDefault();
+    event.returnValue = '';
+  });
   $('file-viewer')?.querySelector('header')?.addEventListener('contextmenu', event => {
     const reference = $('file-viewer').dataset.reference;
     if (reference) showFileMenu(event, reference);
